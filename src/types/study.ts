@@ -1,4 +1,4 @@
-export type NavSection = 'overview' | 'tutor' | 'caderno' | 'materials' | 'classroom' | 'calendar' | 'references' | 'flashcards' | 'pomodoro' | 'notes' | 'planner' | 'gamification';
+export type NavSection = 'overview' | 'tutor' | 'simulado' | 'caderno' | 'materials' | 'classroom' | 'calendar' | 'references' | 'flashcards' | 'pomodoro' | 'notes' | 'planner' | 'gamification';
 
 export type ReviewRating = 'hard' | 'good' | 'easy';
 
@@ -12,6 +12,10 @@ export type TutorTargetMode = 'geral' | 'concurso' | 'certificacao';
 
 export type ConcursoPreset = 'trf3_admin' | 'trf3_ti' | 'custom';
 
+export type ErrorRootCause = 'conceito' | 'pegadinha' | 'confusao_servicos' | 'atencao';
+
+export type GroundingStatus = 'verified' | 'unverified';
+
 export interface TutorTargetConfig {
   mode: TutorTargetMode;
   concursoPreset: ConcursoPreset;
@@ -23,6 +27,7 @@ export interface Subject {
   id: string;
   name: string;
   color: string; // Hex accent used strictly in small indicators/bars
+  updatedAt?: string;
 }
 
 export interface Flashcard {
@@ -39,6 +44,7 @@ export interface Flashcard {
   nextReviewAt: string; // ISO date string
   lastReviewedAt?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface Deck {
@@ -47,6 +53,7 @@ export interface Deck {
   title: string;
   description: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface StudyNote {
@@ -69,6 +76,7 @@ export interface StudyTask {
   estimatedMinutes: number;
   completed: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface FocusSession {
@@ -78,6 +86,7 @@ export interface FocusSession {
   minutes: number;
   completedAt: string; // ISO string
   note?: string;
+  updatedAt?: string;
 }
 
 export interface WeakPointRecord {
@@ -87,6 +96,7 @@ export interface WeakPointRecord {
   evidence: string;
   actionPlan: string;
   severity: 'high' | 'medium' | 'resolved';
+  rootCause?: ErrorRootCause;
   updatedAt: string;
 }
 
@@ -114,6 +124,7 @@ export interface TopicMasteryRecord {
   consecutiveCorrect: number;
   gapWeight: number;
   mastered: boolean;
+  rootCauseCounts?: Partial<Record<ErrorRootCause, number>>;
   lastQuestionSummary?: string;
   lastCompanyUsed?: string;
   lastAttemptAt: string;
@@ -136,6 +147,7 @@ export interface TutorGuidedQuestion {
   goldenRule?: string;
   answeredWithDoubt?: boolean;
   savedTrapToStudy?: boolean;
+  rootCause?: ErrorRootCause;
 }
 
 export interface TutorMessage {
@@ -143,11 +155,14 @@ export interface TutorMessage {
   role: 'user' | 'tutor';
   text: string;
   timestamp: string;
+  updatedAt?: string;
   suggestedFlashcard?: TutorSuggestedFlashcard;
   savedFlashcard?: boolean;
   guidedQuestion?: TutorGuidedQuestion;
   guidedQuestions?: TutorGuidedQuestion[];
   officialSources?: GroundSourceLink[];
+  groundingStatus?: GroundingStatus;
+  unverifiedWarning?: string;
 }
 
 export type ExplanationDepth = 'complete' | 'exam_review' | 'practical';
@@ -174,6 +189,8 @@ export interface DetailedExplanationResult {
   studyChecklist: string[];
   suggestedFlashcards: TutorSuggestedFlashcard[];
   officialSources?: GroundSourceLink[];
+  groundingStatus?: GroundingStatus;
+  unverifiedWarning?: string;
 }
 
 export type RevisionFocusMode = 'recall' | 'sprint' | 'quiz';
@@ -219,6 +236,8 @@ export interface DetailedRevisionResult {
   quizItems: RevisionQuizItem[];
   suggestedFlashcards: TutorSuggestedFlashcard[];
   officialSources?: GroundSourceLink[];
+  groundingStatus?: GroundingStatus;
+  unverifiedWarning?: string;
 }
 
 export interface StudySettings {
@@ -242,6 +261,7 @@ export interface CustomOfficialDocEntry {
   url?: string;
   notes?: string;
   addedAt: string;
+  updatedAt?: string;
 }
 
 export interface MaterialUpdateItem {
@@ -320,6 +340,7 @@ export interface ChalkboardEntry {
   officialSources?: GroundSourceLink[];
   copiedToPhysicalNotebook: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type ChalkboardEntryDraft = Omit<
@@ -343,6 +364,63 @@ export interface InactivityAlertConfig {
   lastCalendarEventLink?: string;
 }
 
+export interface MockExamQuestion {
+  id: string;
+  question: string;
+  options: string[];
+  correctIndex: number;
+  explanation: string;
+  domain: string;
+  subtopic: string;
+  scenarioCompany?: string;
+  correctReason: string;
+  distractorAnalysis: DistractorExplanation[];
+  goldenRule?: string;
+}
+
+export interface MockExamAnswerRecord {
+  questionIndex: number;
+  selectedIndex: number;
+  isCorrect: boolean;
+  elapsedSeconds: number;
+  rootCause?: ErrorRootCause;
+  withDoubt?: boolean;
+  savedFlashcard?: boolean;
+}
+
+export interface MockExamDomainBreakdown {
+  domain: string;
+  weightPct: number;
+  total: number;
+  correct: number;
+  accuracyPct: number;
+}
+
+export interface MockExamAttempt {
+  id: string;
+  examCode: string;
+  subjectId: string;
+  subjectName: string;
+  startedAt: string;
+  completedAt: string;
+  durationLimitSeconds: number;
+  elapsedSeconds: number;
+  totalQuestions: number;
+  correctCount: number;
+  scorePct: number;
+  avgSecondsPerQuestion: number;
+  groundingStatus?: GroundingStatus;
+  unverifiedWarning?: string;
+  officialSources?: GroundSourceLink[];
+  usedFallback?: boolean;
+  questions: MockExamQuestion[];
+  answers: MockExamAnswerRecord[];
+  domainBreakdown: MockExamDomainBreakdown[];
+  rootCauseCounts?: Partial<Record<ErrorRootCause, number>>;
+  recommendedNextTopics: string[];
+  updatedAt?: string;
+}
+
 export interface StudyState {
   schemaVersion?: number;
   subjects: Subject[];
@@ -355,8 +433,11 @@ export interface StudyState {
   topicMastery?: TopicMasteryRecord[];
   tutorMessages?: TutorMessage[];
   chalkboardEntries?: ChalkboardEntry[];
+  mockExamAttempts?: MockExamAttempt[];
   researchCache?: ResearchResult | null;
   customOfficialDocs?: CustomOfficialDocEntry[];
   inactivityConfig?: InactivityAlertConfig;
   settings: StudySettings;
+  settingsUpdatedAt?: string;
+  deletedRecords?: Record<string, string>;
 }

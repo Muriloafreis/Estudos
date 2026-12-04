@@ -41,6 +41,7 @@ import {
   listFolderContents,
 } from '../utils/googleDrive';
 import { saveBackupFolder } from '../utils/googleDriveBackup';
+import { apiFetch } from '../utils/apiClient';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { safeWriteLocalStorage } from '../utils/storageMigration';
 import { toSafeExternalUrl } from '../utils/urlSafety';
@@ -174,7 +175,6 @@ export function DriveMaterialsView({
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [selectedPlanIndices, setSelectedPlanIndices] = useState<Set<number>>(new Set());
-  const [autoAppliedNames, setAutoAppliedNames] = useState<string[] | null>(null);
 
   const activePdfUrlRef = useRef<string | null>(null);
 
@@ -512,7 +512,7 @@ export function DriveMaterialsView({
   };
 
   const runAnalysisForFolder = useCallback(
-    async (rootFolder: BreadcrumbItem, autoApplyIfEmpty: boolean) => {
+    async (rootFolder: BreadcrumbItem) => {
       const token = await obtainLiveToken();
       if (!token) return;
 
@@ -532,11 +532,11 @@ export function DriveMaterialsView({
           return;
         }
 
-        const res = await fetch('/api/analyze-drive-materials', {
+        const res = await apiFetch('/api/analyze-drive-materials', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+            'X-Google-Access-Token': token,
           },
           body: JSON.stringify({
             folderName: rootFolder.name,
@@ -560,7 +560,7 @@ export function DriveMaterialsView({
           'Não foi possível ler a análise dos materiais do Drive.'
         );
         if (!res.ok) {
-          if (res.status === 401) {
+          if (res.status === 401 && String(data?.error || '').toLowerCase().includes('drive')) {
             clearCachedToken();
             setHasLiveToken(false);
           }
@@ -568,13 +568,9 @@ export function DriveMaterialsView({
         }
 
         const generated = data as AnalysisResult;
-        if (autoApplyIfEmpty && generated.subjects.length > 0) {
-          onApplyGeneratedSubjects(generated.subjects, 'replace');
-          setAutoAppliedNames(generated.subjects.map((s) => s.name));
-        } else {
-          setAnalysisResult(generated);
-          setSelectedPlanIndices(new Set(generated.subjects.map((_, i) => i)));
-        }
+        // Sempre exibir prévia para confirmação explícita do usuário antes de alterar o workspace ou backup no Drive.
+        setAnalysisResult(generated);
+        setSelectedPlanIndices(new Set(generated.subjects.map((_, i) => i)));
       } catch (err) {
         if (err instanceof DriveAuthError) {
           clearCachedToken();
@@ -591,13 +587,13 @@ export function DriveMaterialsView({
         setAnalyzing(false);
       }
     },
-    [obtainLiveToken, onApplyGeneratedSubjects]
+    [obtainLiveToken]
   );
 
   const handleAnalyzeMaterials = async () => {
     const rootFolder = breadcrumbs[0];
     if (!rootFolder) return;
-    await runAnalysisForFolder(rootFolder, false);
+    await runAnalysisForFolder(rootFolder);
   };
 
   const handleCreateSubjectsFromFoldersOnly = async () => {
@@ -681,7 +677,7 @@ export function DriveMaterialsView({
       !analyzing
     ) {
       autoTriggeredRef.current = true;
-      runAnalysisForFolder(breadcrumbs[0], true);
+      void runAnalysisForFolder(breadcrumbs[0]);
     }
   }, [hasLiveToken, needsAuth, subjects.length, breadcrumbs, analyzing, runAnalysisForFolder]);
 
@@ -902,22 +898,6 @@ export function DriveMaterialsView({
             Extraindo conteúdo de documentos, PDFs e subpastas para gerar matérias, resumos Cornell, flashcards e tarefas.
           </p>
         </section>
-      )}
-
-      {autoAppliedNames && autoAppliedNames.length > 0 && (
-        <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="text-sm text-emerald-800 dark:text-emerald-200">
-            <strong>Matérias criadas a partir do Google Drive:</strong>{' '}
-            {autoAppliedNames.join(', ')}.
-          </div>
-          <button
-            type="button"
-            onClick={() => setAutoAppliedNames(null)}
-            className="text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:underline self-start sm:self-center shrink-0"
-          >
-            Fechar aviso
-          </button>
-        </div>
       )}
 
       {analysisResult && (

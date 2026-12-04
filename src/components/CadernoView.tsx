@@ -28,6 +28,7 @@ import {
 } from '../types/study';
 import { formatChalkboardForCopy, studySessionToChalkboardDraft } from '../utils/chalkboard';
 import { getCustomOfficialDocsForSubject } from '../utils/officialDocsStorage';
+import { apiFetch } from '../utils/apiClient';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { toSafeExternalUrl } from '../utils/urlSafety';
 
@@ -136,7 +137,7 @@ export function CadernoView({
 
     const pollJob = async () => {
       try {
-        const res = await fetch(`/api/ai-jobs/${pendingJob.jobId}`);
+        const res = await apiFetch(`/api/ai-jobs/${pendingJob.jobId}`);
         if (!res.ok) {
           setPendingJob(null);
           return;
@@ -285,7 +286,7 @@ export function CadernoView({
         .sort((a, b) => a.orderNumber - b.orderNumber)
         .map((e) => `${String(e.orderNumber).padStart(2, '0')}. ${e.title}`);
 
-      const res = await fetch('/api/caderno/generate-board', {
+      const res = await apiFetch('/api/caderno/generate-board', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

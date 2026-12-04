@@ -8,6 +8,7 @@ import { DriveMaterialsView } from './components/DriveMaterialsView';
 import { FlashcardsView } from './components/FlashcardsView';
 import { GamificationView } from './components/GamificationView';
 import { InactivityAlertModal, InactivityModalMode } from './components/InactivityAlertModal';
+import { MockExamView } from './components/MockExamView';
 import { NotesView } from './components/NotesView';
 import { OverviewView } from './components/OverviewView';
 import { PlannerView } from './components/PlannerView';
@@ -15,10 +16,12 @@ import { formatMmSs, PomodoroView, TimerMode } from './components/PomodoroView';
 import { ReferencesView } from './components/ReferencesView';
 import { CloudSyncStatus, SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
+import { SyncConflictModal, SyncConflictState } from './components/SyncConflictModal';
 import { TutorView } from './components/TutorView';
 import { getTargetSummaryLabel, getTrf3SubjectPlans } from './data/trf3Preset';
 import { useStudyStore } from './hooks/useStudyStore';
 import { NavSection, StudyState, StudyTask, TutorTargetConfig } from './types/study';
+import { detectBackupDivergence, mergeCloudBackupsLww } from './utils/backupSyncEngine';
 import { studySessionToChalkboardDraft } from './utils/chalkboard';
 import {
   AchievementItem,
@@ -37,20 +40,26 @@ import {
   subscribeTokenChange,
 } from './utils/googleAuth';
 import { CalendarAuthError, createCalendarEvent } from './utils/googleCalendar';
-import { DriveAuthError } from './utils/googleDrive';
+import { DriveAuthError, DriveFile } from './utils/googleDrive';
 import {
   applyTutorCachesFromBackup,
   buildCloudBackupPayload,
   CloudBackupPayload,
   countStudyRecords,
+  createDriveVersionedSnapshot,
   downloadDriveBackup,
   findDriveBackupFile,
   getSavedBackupFolder,
   hasLessonsOrNotes,
   isLocalStateEmptyForRestore,
+  listDriveBackupSnapshots,
+  readLastSnapshotAtMs,
+  readLastSyncedChecksum,
   readLocalUpdatedAtMs,
   resolveBackupRootFolder,
+  saveLocalBackupSnapshot,
   uploadDriveBackupMultipart,
+  writeLastSyncedChecksum,
   writeLocalUpdatedAtMs,
 } from './utils/googleDriveBackup';
 import { isCardDue } from './utils/sm2';
@@ -156,6 +165,10 @@ const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
     title: 'Professor Particular',
     subtitle: 'Diagnóstico, chat socrático, explicações detalhadas e revisão guiada',
   },
+  simulado: {
+    title: 'Simulados Cronometrados',
+    subtitle: 'Provas por domínio do blueprint oficial, causa raiz dos erros e análise de tendência',
+  },
   caderno: {
     title: 'Caderno · Quadro Negro',
     subtitle: 'Anotações organizadas em sequência lógica para você copiar no seu caderno físico',
@@ -202,7 +215,10 @@ export default function App() {
   const {
     state,
     storageError,
+    storageNotice,
     dismissStorageError,
+    dismissStorageNotice,
+    compactLocalCaches,
     addSubject,
     deleteSubject,
     addDeck,
@@ -227,6 +243,7 @@ export default function App() {
     upsertWeakPoints,
     resolveWeakPoint,
     deleteWeakPoint,
+    updateWeakPointRootCause,
     appendTutorMessages,
     clearTutorMessages,
     answerTutorGuidedQuestion,
@@ -235,6 +252,9 @@ export default function App() {
     recordQuestionOutcome,
     saveTutorSuggestedFlashcard,
     savePostErrorRemediation,
+    saveMockExamAttempt,
+    deleteMockExamAttempt,
+    saveReviewedFlashcardsBatch,
     mergeResearchCache,
     createSubjectFromResearch,
     addChalkboardEntry,
@@ -248,6 +268,11 @@ export default function App() {
   const [quickReviewDeckId, setQuickReviewDeckId] = useState<string | null>(null);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(state.notes[0]?.id ?? null);
   const [calendarPrefill, setCalendarPrefill] = useState<CalendarSchedulePrefill | null>(null);
+  const [tutorPromptRequest, setTutorPromptRequest] = useState<{
+    id: string;
+    prompt: string;
+    subjectId?: string;
+  } | null>(null);
   const [tutorTarget, setTutorTarget] = useState<TutorTargetConfig>(() => loadInitialTutorTarget());
 
   useEffect(() => {
@@ -280,6 +305,10 @@ export default function App() {
   );
   const [cloudBackupFileId, setCloudBackupFileId] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
+  const [syncConflict, setSyncConflict] = useState<SyncConflictState | null>(null);
+  const [conflictModalOpen, setConflictModalOpen] = useState(false);
+  const [isResolvingConflict, setIsResolvingConflict] = useState(false);
+  const [conflictResolveError, setConflictResolveError] = useState<string | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -333,9 +362,15 @@ export default function App() {
       ) {
         setTutorTarget(payload.tutorTarget);
       }
+      if (payload.inactivityConfig && typeof payload.inactivityConfig === 'object') {
+        setInactivityConfig(payload.inactivityConfig);
+      }
       applyTutorCachesFromBackup(payload);
       const remoteMs = Date.parse(payload.updatedAt || remoteModifiedTime || '') || Date.now();
       writeLocalUpdatedAtMs(remoteMs);
+      if (payload.checksum) {
+        writeLastSyncedChecksum(payload.checksum);
+      }
       setCloudLastSyncedAt(payload.updatedAt || remoteModifiedTime || new Date().toISOString());
       setSelectedNoteId((prev) => {
         if (prev && payload.notes?.some((n) => n.id === prev)) return prev;
@@ -345,70 +380,93 @@ export default function App() {
     []
   );
 
-  const uploadBackupNow = useCallback(async (tokenOverride?: string): Promise<void> => {
-    if (isSyncInFlightRef.current) {
-      pendingUploadAfterSyncRef.current = true;
-      return;
-    }
-
-    const token = tokenOverride ?? (await getAccessToken());
-    if (!token) {
-      setCloudStatus('needs_auth');
-      return;
-    }
-
-    isSyncInFlightRef.current = true;
-    setCloudStatus('syncing');
-    setCloudError(null);
-
-    try {
-      if (!cloudFolderIdRef.current) {
-        const folder = await resolveBackupRootFolder(token);
-        cloudFolderIdRef.current = folder.id;
-        setCloudFolderName(folder.name);
+  const uploadBackupNow = useCallback(
+    async (
+      tokenOverride?: string,
+      options?: { forceSnapshot?: boolean; payloadOverride?: CloudBackupPayload }
+    ): Promise<void> => {
+      if (isSyncInFlightRef.current) {
+        pendingUploadAfterSyncRef.current = true;
+        return;
       }
 
-      const localMs = readLocalUpdatedAtMs() || Date.now();
-      writeLocalUpdatedAtMs(localMs);
-      const updatedIso = new Date(localMs).toISOString();
-      const payload = buildCloudBackupPayload(
-        stateRef.current,
-        tutorTargetRef.current,
-        updatedIso,
-        inactivityConfigRef.current
-      );
-
-      const uploaded = await uploadDriveBackupMultipart(token, payload, {
-        fileId: cloudBackupFileIdRef.current,
-        folderId: cloudFolderIdRef.current,
-      });
-
-      cloudBackupFileIdRef.current = uploaded.id;
-      setCloudBackupFileId(uploaded.id);
-      setCloudLastSyncedAt(updatedIso);
-      setCloudStatus('synced');
-    } catch (err) {
-      if (err instanceof DriveAuthError) {
-        clearCachedToken();
+      const token = tokenOverride ?? (await getAccessToken());
+      if (!token) {
         setCloudStatus('needs_auth');
-        setCloudError('Sessão do Google Drive expirou. Reconecte para sincronizar.');
-      } else {
-        setCloudStatus('error');
-        setCloudError(
-          err instanceof Error ? err.message : 'Falha ao enviar backup para o Google Drive.'
-        );
+        return;
       }
-      throw err;
-    } finally {
-      isSyncInFlightRef.current = false;
-      if (pendingUploadAfterSyncRef.current) {
-        pendingUploadAfterSyncRef.current = false;
-        window.setTimeout(() => {
-          void uploadBackupNow().catch(() => undefined);
-        }, 3000);
+
+      isSyncInFlightRef.current = true;
+      setCloudStatus('syncing');
+      setCloudError(null);
+
+      try {
+        if (!cloudFolderIdRef.current) {
+          const folder = await resolveBackupRootFolder(token);
+          cloudFolderIdRef.current = folder.id;
+          setCloudFolderName(folder.name);
+        }
+
+        const localMs = readLocalUpdatedAtMs() || Date.now();
+        writeLocalUpdatedAtMs(localMs);
+        const updatedIso = new Date(localMs).toISOString();
+        const payload =
+          options?.payloadOverride ??
+          buildCloudBackupPayload(
+            stateRef.current,
+            tutorTargetRef.current,
+            updatedIso,
+            inactivityConfigRef.current
+          );
+
+        const prevSyncedChecksum = readLastSyncedChecksum();
+        const uploaded = await uploadDriveBackupMultipart(token, payload, {
+          fileId: cloudBackupFileIdRef.current,
+          folderId: cloudFolderIdRef.current,
+        });
+
+        cloudBackupFileIdRef.current = uploaded.id;
+        setCloudBackupFileId(uploaded.id);
+        writeLastSyncedChecksum(payload.checksum);
+        setCloudLastSyncedAt(payload.updatedAt || updatedIso);
+        setCloudStatus('synced');
+
+        // Create versioned snapshot on explicit backups or when content changed after >= 5 min
+        const SNAPSHOT_THROTTLE_MS = 5 * 60 * 1000;
+        const shouldSnapshot =
+          Boolean(options?.forceSnapshot) ||
+          (payload.checksum !== prevSyncedChecksum &&
+            Date.now() - readLastSnapshotAtMs() >= SNAPSHOT_THROTTLE_MS);
+
+        if (shouldSnapshot) {
+          void createDriveVersionedSnapshot(token, payload, cloudFolderIdRef.current).catch(
+            () => undefined
+          );
+        }
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          clearCachedToken();
+          setCloudStatus('needs_auth');
+          setCloudError('Sessão do Google Drive expirou. Reconecte para sincronizar.');
+        } else {
+          setCloudStatus('error');
+          setCloudError(
+            err instanceof Error ? err.message : 'Falha ao enviar backup para o Google Drive.'
+          );
+        }
+        throw err;
+      } finally {
+        isSyncInFlightRef.current = false;
+        if (pendingUploadAfterSyncRef.current) {
+          pendingUploadAfterSyncRef.current = false;
+          window.setTimeout(() => {
+            void uploadBackupNow().catch(() => undefined);
+          }, 3000);
+        }
       }
-    }
-  }, []);
+    },
+    []
+  );
 
   const scheduleDebouncedCloudSave = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -464,28 +522,59 @@ export default function App() {
           const localUpdatedMs = readLocalUpdatedAtMs();
           const remoteUpdatedMs =
             Date.parse(remotePayload.updatedAt || existingFile.modifiedTime || '') || 0;
+          const localPayload = buildCloudBackupPayload(
+            localState,
+            tutorTargetRef.current,
+            new Date(localUpdatedMs || Date.now()).toISOString(),
+            inactivityConfigRef.current
+          );
 
-          const localEmpty = isLocalStateEmptyForRestore(localState);
-          const localZeroLessonsAndNotes = !hasLessonsOrNotes(localState);
-          const remoteHasRecords =
-            hasLessonsOrNotes(remotePayload) || countStudyRecords(remotePayload) > 0;
+          const decision = detectBackupDivergence({
+            localPayload,
+            remotePayload,
+            lastSyncedChecksum: readLastSyncedChecksum(),
+            localUpdatedMs,
+            remoteUpdatedMs,
+          });
 
-          // Prioritize restoring from Drive when local state has 0 lessons & 0 notes and Drive has data,
-          // or when Drive backup is newer than local storage.
-          if (
-            (localEmpty && remoteHasRecords) ||
-            (localZeroLessonsAndNotes && remoteHasRecords) ||
-            (remoteHasRecords && remoteUpdatedMs > localUpdatedMs + 1500)
-          ) {
+          if (decision === 'auto_restore_remote') {
+            if (!isLocalStateEmptyForRestore(localState)) {
+              saveLocalBackupSnapshot(
+                localPayload,
+                'pre_restore',
+                'Snapshot automático antes de restaurar do Google Drive'
+              );
+            }
             applyDriveRestore(remotePayload, existingFile.modifiedTime);
             hasInitialCloudCheckRef.current = true;
+            setSyncConflict(null);
+            setConflictModalOpen(false);
             setCloudStatus('synced');
             showToast('Aulas, anotações, flashcards e tarefas restaurados do Google Drive.');
-          } else if (localUpdatedMs > remoteUpdatedMs + 1500 && !localEmpty) {
+          } else if (decision === 'auto_upload_local') {
             hasInitialCloudCheckRef.current = true;
+            setSyncConflict(null);
+            setConflictModalOpen(false);
             shouldUploadAfterCheck = true;
+          } else if (decision === 'conflict') {
+            const mergePreview = mergeCloudBackupsLww(localPayload, remotePayload);
+            hasInitialCloudCheckRef.current = false;
+            setSyncConflict({
+              localPayload,
+              remotePayload,
+              remoteFileId: existingFile.id,
+              remoteModifiedTime: existingFile.modifiedTime,
+              mergePreview,
+              detectedAt: new Date().toISOString(),
+            });
+            setConflictResolveError(null);
+            setConflictModalOpen(true);
+            setCloudStatus('conflict');
           } else {
             hasInitialCloudCheckRef.current = true;
+            setSyncConflict(null);
+            setConflictModalOpen(false);
+            writeLastSyncedChecksum(remotePayload.checksum ?? localPayload.checksum);
             setCloudLastSyncedAt(
               remotePayload.updatedAt || existingFile.modifiedTime || new Date().toISOString()
             );
@@ -495,6 +584,8 @@ export default function App() {
           cloudBackupFileIdRef.current = null;
           setCloudBackupFileId(null);
           hasInitialCloudCheckRef.current = true;
+          setSyncConflict(null);
+          setConflictModalOpen(false);
 
           if (
             countStudyRecords(stateRef.current) > 0 ||
@@ -659,9 +750,11 @@ export default function App() {
       }
     }
     hasInitialCloudCheckRef.current = true;
+    setSyncConflict(null);
+    setConflictModalOpen(false);
     writeLocalUpdatedAtMs(Date.now());
-    await uploadBackupNow(authRes.accessToken);
-    showToast('Backup completo salvo em caderno-estudos-backup.json no Drive.');
+    await uploadBackupNow(authRes.accessToken, { forceSnapshot: true });
+    showToast('Backup completo e snapshot versionado salvos no Google Drive.');
   };
 
   const handlePreviewRestoreFromDrive = async (): Promise<CloudBackupPayload | null> => {
@@ -686,9 +779,138 @@ export default function App() {
 
   const handleConfirmRestoreFromDrive = (payload: CloudBackupPayload) => {
     hasInitialCloudCheckRef.current = true;
+    setSyncConflict(null);
+    setConflictModalOpen(false);
     applyDriveRestore(payload, payload.updatedAt);
     setCloudStatus('synced');
-    showToast('Workspace restaurado com sucesso a partir do Google Drive.');
+    showToast('Workspace restaurado com sucesso.');
+  };
+
+  const handleImportBackupPayload = (payload: CloudBackupPayload, sourceLabel: string) => {
+    applyDriveRestore(payload, payload.updatedAt);
+    if (hasLiveGoogleToken) {
+      hasInitialCloudCheckRef.current = true;
+    }
+    setSyncConflict(null);
+    setConflictModalOpen(false);
+    showToast(sourceLabel);
+  };
+
+  const handleListDriveSnapshots = async (): Promise<DriveFile[]> => {
+    const token = await getAccessToken();
+    if (!token) return [];
+    if (!cloudFolderIdRef.current) {
+      const folder = await resolveBackupRootFolder(token);
+      cloudFolderIdRef.current = folder.id;
+      setCloudFolderName(folder.name);
+    }
+    return listDriveBackupSnapshots(token, cloudFolderIdRef.current);
+  };
+
+  const handleDownloadDriveSnapshot = async (fileId: string): Promise<CloudBackupPayload> => {
+    const authRes = await ensureAccessTokenInteractive();
+    if (!authRes) {
+      throw new Error('Conecte sua conta Google para baixar versões do Drive.');
+    }
+    return downloadDriveBackup(authRes.accessToken, fileId);
+  };
+
+  const handleResolveConflictMerge = async () => {
+    if (!syncConflict) return;
+    setIsResolvingConflict(true);
+    setConflictResolveError(null);
+    try {
+      const authRes = await ensureAccessTokenInteractive();
+      if (!authRes) {
+        throw new Error('Conecte sua conta Google para concluir a mesclagem no Drive.');
+      }
+      saveLocalBackupSnapshot(
+        syncConflict.localPayload,
+        'pre_merge',
+        'Snapshot local antes da mesclagem'
+      );
+      await createDriveVersionedSnapshot(
+        authRes.accessToken,
+        syncConflict.remotePayload,
+        cloudFolderIdRef.current
+      ).catch(() => undefined);
+
+      const mergedPayload = syncConflict.mergePreview.merged;
+      applyDriveRestore(mergedPayload, mergedPayload.updatedAt);
+      hasInitialCloudCheckRef.current = true;
+      await uploadBackupNow(authRes.accessToken, {
+        forceSnapshot: true,
+        payloadOverride: mergedPayload,
+      });
+
+      setSyncConflict(null);
+      setConflictModalOpen(false);
+      showToast('Conflito resolvido: alterações locais e do Drive foram mescladas por item.');
+    } catch (err) {
+      setConflictResolveError(
+        err instanceof Error ? err.message : 'Falha ao aplicar mesclagem no Google Drive.'
+      );
+    } finally {
+      setIsResolvingConflict(false);
+    }
+  };
+
+  const handleResolveConflictUseRemote = async () => {
+    if (!syncConflict) return;
+    setIsResolvingConflict(true);
+    setConflictResolveError(null);
+    try {
+      saveLocalBackupSnapshot(
+        syncConflict.localPayload,
+        'pre_restore',
+        'Snapshot local antes de usar versão do Drive'
+      );
+      hasInitialCloudCheckRef.current = true;
+      applyDriveRestore(
+        syncConflict.remotePayload,
+        syncConflict.remoteModifiedTime || syncConflict.remotePayload.updatedAt
+      );
+      setSyncConflict(null);
+      setConflictModalOpen(false);
+      setCloudStatus('synced');
+      showToast('Versão do Google Drive aplicada (backup local salvo como snapshot).');
+    } catch (err) {
+      setConflictResolveError(
+        err instanceof Error ? err.message : 'Falha ao aplicar versão do Google Drive.'
+      );
+    } finally {
+      setIsResolvingConflict(false);
+    }
+  };
+
+  const handleResolveConflictKeepLocal = async () => {
+    if (!syncConflict) return;
+    setIsResolvingConflict(true);
+    setConflictResolveError(null);
+    try {
+      const authRes = await ensureAccessTokenInteractive();
+      if (!authRes) {
+        throw new Error('Conecte sua conta Google para enviar a versão local para o Drive.');
+      }
+      await createDriveVersionedSnapshot(
+        authRes.accessToken,
+        syncConflict.remotePayload,
+        cloudFolderIdRef.current
+      ).catch(() => undefined);
+
+      hasInitialCloudCheckRef.current = true;
+      writeLocalUpdatedAtMs(Date.now());
+      await uploadBackupNow(authRes.accessToken, { forceSnapshot: true });
+      setSyncConflict(null);
+      setConflictModalOpen(false);
+      showToast('Versão local mantida e enviada ao Drive (versão anterior salva no histórico).');
+    } catch (err) {
+      setConflictResolveError(
+        err instanceof Error ? err.message : 'Falha ao enviar versão local para o Drive.'
+      );
+    } finally {
+      setIsResolvingConflict(false);
+    }
   };
 
   useEffect(() => {
@@ -1060,6 +1282,7 @@ export default function App() {
         pendingTasksCount={pendingTasksCount}
         activeWeakPointsCount={activeWeakPointsCount}
         uncopiedCadernoCount={uncopiedCadernoCount}
+        mockExamsCount={state.mockExamAttempts?.length ?? 0}
         userLevel={gamificationSummary.level}
         subjects={state.subjects}
         theme={state.settings.theme}
@@ -1100,30 +1323,38 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  if (cloudStatus === 'needs_auth' || cloudStatus === 'idle') {
+                  if (cloudStatus === 'conflict' && syncConflict) {
+                    setConflictModalOpen(true);
+                  } else if (cloudStatus === 'needs_auth' || cloudStatus === 'idle') {
                     void handleConnectCloudDrive().catch(() => setSettingsOpen(true));
                   } else {
                     setSettingsOpen(true);
                   }
                 }}
                 title={
-                  cloudError ||
-                  (cloudLastSyncedAt
-                    ? `Última sincronização: ${new Date(cloudLastSyncedAt).toLocaleString('pt-BR')}`
-                    : 'Gerenciar backup e sincronização com Google Drive')
+                  cloudStatus === 'conflict'
+                    ? 'Conflito de sincronização detectado. Clique para escolher ou mesclar alterações.'
+                    : cloudError ||
+                      (cloudLastSyncedAt
+                        ? `Última sincronização: ${new Date(cloudLastSyncedAt).toLocaleString('pt-BR')}`
+                        : 'Gerenciar backup e sincronização com Google Drive')
                 }
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                   cloudStatus === 'synced'
                     ? 'border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/50'
-                    : cloudStatus === 'syncing' || cloudStatus === 'restoring'
-                      ? 'border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
-                      : cloudStatus === 'error'
-                        ? 'border-red-200 dark:border-red-800/80 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300 hover:bg-red-100/70'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    : cloudStatus === 'conflict'
+                      ? 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/60'
+                      : cloudStatus === 'syncing' || cloudStatus === 'restoring'
+                        ? 'border-blue-200 dark:border-blue-800/80 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300'
+                        : cloudStatus === 'error'
+                          ? 'border-red-200 dark:border-red-800/80 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300 hover:bg-red-100/70'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 {cloudStatus === 'syncing' || cloudStatus === 'restoring' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                ) : cloudStatus === 'conflict' ? (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 ) : cloudStatus === 'needs_auth' || cloudStatus === 'error' || cloudStatus === 'idle' ? (
                   <CloudOff className="h-3.5 w-3.5 shrink-0" />
                 ) : (
@@ -1131,6 +1362,7 @@ export default function App() {
                 )}
                 <span className="hidden sm:inline">
                   {cloudStatus === 'synced' && 'Nuvem: Sincronizado com Drive'}
+                  {cloudStatus === 'conflict' && 'Nuvem: Conflito — resolver'}
                   {cloudStatus === 'syncing' && 'Sincronizando...'}
                   {cloudStatus === 'restoring' && 'Restaurando do Drive...'}
                   {cloudStatus === 'needs_auth' && 'Nuvem: Conectar Drive'}
@@ -1139,6 +1371,7 @@ export default function App() {
                 </span>
                 <span className="sm:hidden">
                   {cloudStatus === 'synced' && 'Sincronizado'}
+                  {cloudStatus === 'conflict' && 'Conflito'}
                   {cloudStatus === 'syncing' && 'Sincronizando...'}
                   {cloudStatus === 'restoring' && 'Restaurando...'}
                   {(cloudStatus === 'needs_auth' || cloudStatus === 'idle') && 'Conectar Drive'}
@@ -1171,6 +1404,25 @@ export default function App() {
         {/* Main Workspace Viewport */}
         <main className="flex-1 px-4 sm:px-8 py-6 sm:py-8">
           <div className="max-w-6xl mx-auto">
+            {storageNotice && !storageError && (
+              <div
+                role="status"
+                className="mb-5 flex items-start justify-between gap-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 px-4 py-3 text-xs sm:text-sm text-blue-900 dark:text-blue-200"
+              >
+                <div className="space-y-0.5 min-w-0">
+                  <p className="font-semibold">Armazenamento local otimizado automaticamente</p>
+                  <p className="text-xs opacity-90">{storageNotice}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={dismissStorageNotice}
+                  aria-label="Fechar aviso de compactação"
+                  className="p-1 rounded-md hover:bg-blue-200/60 dark:hover:bg-blue-900/50 transition-colors shrink-0"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            )}
             {storageError && (
               <div
                 role="alert"
@@ -1261,6 +1513,30 @@ export default function App() {
                   return created;
                 }}
                 onOpenCaderno={() => setActiveSection('caderno')}
+                onUpdateWeakPointRootCause={updateWeakPointRootCause}
+                pendingPromptRequest={tutorPromptRequest}
+                onConsumePendingPrompt={() => setTutorPromptRequest(null)}
+                onOpenSimulado={() => setActiveSection('simulado')}
+              />
+            )}
+
+            {activeSection === 'simulado' && (
+              <MockExamView
+                state={state}
+                tutorTarget={tutorTarget}
+                onSaveMockExamAttempt={saveMockExamAttempt}
+                onDeleteMockExamAttempt={deleteMockExamAttempt}
+                onRecordQuestionOutcome={recordQuestionOutcome}
+                onSaveReviewedFlashcards={saveReviewedFlashcardsBatch}
+                onNavigateToTutorWithPrompt={(prompt, subjectId) => {
+                  setTutorPromptRequest({
+                    id: `sim-prompt-${Date.now().toString(36)}`,
+                    prompt,
+                    subjectId,
+                  });
+                  setActiveSection('tutor');
+                }}
+                onShowToast={showToast}
               />
             )}
 
@@ -1496,11 +1772,14 @@ export default function App() {
               <NotesView
                 subjects={state.subjects}
                 notes={state.notes}
+                decks={state.decks}
                 selectedNoteId={selectedNoteId}
                 onSelectNote={setSelectedNoteId}
                 onAddNote={addNote}
                 onUpdateNote={updateNote}
                 onDeleteNote={deleteNote}
+                onSaveReviewedFlashcards={saveReviewedFlashcardsBatch}
+                onShowToast={showToast}
               />
             )}
 
@@ -1572,11 +1851,13 @@ export default function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         state={state}
+        tutorTarget={tutorTarget}
+        inactivityConfig={inactivityConfig}
         onUpdateSettings={updateSettings}
         onAddSubject={addSubject}
         onDeleteSubject={deleteSubject}
         onClearAll={clearAllData}
-        onImportState={importState}
+        onImportBackupPayload={handleImportBackupPayload}
         cloudStatus={cloudStatus}
         cloudLastSyncedAt={cloudLastSyncedAt}
         cloudFolderName={cloudFolderName}
@@ -1586,6 +1867,20 @@ export default function App() {
         onManualBackupToDrive={handleManualBackupToDrive}
         onPreviewRestoreFromDrive={handlePreviewRestoreFromDrive}
         onConfirmRestoreFromDrive={handleConfirmRestoreFromDrive}
+        onOpenConflictModal={() => setConflictModalOpen(true)}
+        onListDriveSnapshots={handleListDriveSnapshots}
+        onDownloadDriveSnapshot={handleDownloadDriveSnapshot}
+        onCompactLocalCaches={compactLocalCaches}
+      />
+
+      <SyncConflictModal
+        conflict={conflictModalOpen ? syncConflict : null}
+        isResolving={isResolvingConflict}
+        errorMessage={conflictResolveError}
+        onResolveMerge={handleResolveConflictMerge}
+        onResolveUseRemote={handleResolveConflictUseRemote}
+        onResolveKeepLocal={handleResolveConflictKeepLocal}
+        onDismissLater={() => setConflictModalOpen(false)}
       />
 
       <InactivityAlertModal

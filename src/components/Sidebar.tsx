@@ -1,4 +1,4 @@
-import { BookOpen, Calendar, CalendarCheck2, Clock, FileText, FolderOpen, Globe, GraduationCap, LayoutDashboard, Moon, PenTool, School, Settings, Sun, Trophy, X } from 'lucide-react';
+import { BookOpen, Calendar, CalendarCheck2, ClipboardCheck, Clock, FileText, FolderOpen, Globe, GraduationCap, LayoutDashboard, Moon, PenTool, School, Settings, Sun, Trophy, X } from 'lucide-react';
 import { NavSection, Subject } from '../types/study';
 
 interface SidebarProps {
@@ -8,6 +8,7 @@ interface SidebarProps {
   pendingTasksCount: number;
   activeWeakPointsCount: number;
   uncopiedCadernoCount: number;
+  mockExamsCount?: number;
   userLevel: number;
   subjects: Subject[];
   theme: 'light' | 'dark';
@@ -26,6 +27,7 @@ export function Sidebar({
   pendingTasksCount,
   activeWeakPointsCount,
   uncopiedCadernoCount,
+  mockExamsCount = 0,
   userLevel,
   subjects,
   theme,
@@ -44,6 +46,7 @@ export function Sidebar({
   }[] = [
     { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard },
     { id: 'tutor', label: 'Professor Particular', icon: GraduationCap, count: activeWeakPointsCount > 0 ? activeWeakPointsCount : undefined },
+    { id: 'simulado', label: 'Simulados', icon: ClipboardCheck, count: mockExamsCount > 0 ? mockExamsCount : undefined },
     { id: 'caderno', label: 'Caderno', icon: PenTool, count: uncopiedCadernoCount > 0 ? uncopiedCadernoCount : undefined },
     { id: 'materials', label: 'Materiais (Drive)', icon: FolderOpen },
     { id: 'classroom', label: 'Google Classroom', icon: School },

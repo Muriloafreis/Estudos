@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Compass,
   ExternalLink,
   Eye,
@@ -24,6 +25,7 @@ import {
   RotateCcw,
   Scale,
   Send,
+  ShieldAlert,
   Target,
   Trash2,
   XCircle,
@@ -47,6 +49,7 @@ import {
   CustomOfficialDocEntry,
   DetailedExplanationResult,
   DetailedRevisionResult,
+  ErrorRootCause,
   ExplanationDepth,
   GroundSourceLink,
   ReviewRating,
@@ -63,6 +66,9 @@ import {
   WeakPointRecord,
 } from '../types/study';
 import {
+  CURATED_CONFUSABLE_SERVICE_PAIRS,
+  ERROR_ROOT_CAUSE_META,
+  extractExamCode,
   extractRecentCompaniesFromMessages,
   getAdaptiveGapSummary,
   getBlueprintCoverage,
@@ -75,6 +81,7 @@ import {
 } from '../utils/chalkboard';
 import { readCustomOfficialDocs, saveCustomOfficialDocs } from '../utils/officialDocsStorage';
 import { buildFollowUpScenarioPrompt } from '../utils/postErrorRemediation';
+import { apiFetch } from '../utils/apiClient';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { isCardDue } from '../utils/sm2';
 import { safeWriteLocalStorage } from '../utils/storageMigration';
@@ -91,11 +98,13 @@ interface TutorViewProps {
       evidence: string;
       actionPlan: string;
       severity: 'high' | 'medium';
+      rootCause?: ErrorRootCause;
     }>,
     replaceUnresolved?: boolean
   ) => void;
   onResolveWeakPoint: (weakPointId: string) => void;
   onDeleteWeakPoint: (weakPointId: string) => void;
+  onUpdateWeakPointRootCause?: (weakPointId: string, rootCause: ErrorRootCause) => void;
   onAppendMessages: (msgs: TutorMessage[]) => void;
   onClearMessages: () => void;
   onAnswerGuidedQuestion: (messageId: string, optionIndex: number, questionIndex?: number) => void;
@@ -108,6 +117,7 @@ interface TutorViewProps {
     subtopic: string;
     isCorrect: boolean;
     withDoubt?: boolean;
+    rootCause?: ErrorRootCause;
     company?: string;
     questionSummary?: string;
     goldenRule?: string;
@@ -141,6 +151,9 @@ interface TutorViewProps {
   onCreateSubject: (name: string, color?: string) => Subject;
   onCreateChalkboardEntry: (draft: ChalkboardEntryDraft) => ChalkboardEntry;
   onOpenCaderno: () => void;
+  pendingPromptRequest?: { id: string; prompt: string; subjectId?: string } | null;
+  onConsumePendingPrompt?: () => void;
+  onOpenSimulado?: () => void;
 }
 
 const MODE_OPTIONS: { id: TutorMode; label: string; description: string }[] = [
@@ -273,6 +286,7 @@ export function TutorView({
   onUpsertWeakPoints,
   onResolveWeakPoint,
   onDeleteWeakPoint,
+  onUpdateWeakPointRootCause,
   onAppendMessages,
   onClearMessages,
   onAnswerGuidedQuestion,
@@ -287,6 +301,9 @@ export function TutorView({
   onCreateSubject,
   onCreateChalkboardEntry,
   onOpenCaderno,
+  pendingPromptRequest,
+  onConsumePendingPrompt,
+  onOpenSimulado,
 }: TutorViewProps) {
   const [activeTab, setActiveTab] = useState<'chat' | 'explanations' | 'review'>('chat');
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>(() => {
@@ -305,6 +322,8 @@ export function TutorView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [diagnoseNotice, setDiagnoseNotice] = useState<string | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const [questionRootCauses, setQuestionRootCauses] = useState<Record<string, ErrorRootCause>>({});
+  const lastConsumedPromptIdRef = useRef<string | null>(null);
 
   // Detailed explanations tab state
   const [explainTopic, setExplainTopic] = useState('');
@@ -520,7 +539,7 @@ export function TutorView({
 
     const pollJob = async () => {
       try {
-        const res = await fetch(`/api/ai-jobs/${pendingJob.jobId}`);
+        const res = await apiFetch(`/api/ai-jobs/${pendingJob.jobId}`);
         if (!res.ok) {
           setPendingJob(null);
           return;
@@ -555,6 +574,11 @@ export function TutorView({
                   role: 'tutor',
                   text: job.result.tutorOpeningMessage,
                   timestamp: new Date().toISOString(),
+                  officialSources: Array.isArray(job.result.officialSources)
+                    ? job.result.officialSources
+                    : undefined,
+                  groundingStatus: job.result.groundingStatus,
+                  unverifiedWarning: job.result.unverifiedWarning,
                 },
               ]);
             }
@@ -674,6 +698,8 @@ export function TutorView({
                 officialSources: Array.isArray(job.result.officialSources)
                   ? job.result.officialSources
                   : undefined,
+                groundingStatus: job.result.groundingStatus,
+                unverifiedWarning: job.result.unverifiedWarning,
               },
             ]);
             setErrorMsg(null);
@@ -816,7 +842,7 @@ export function TutorView({
         customOfficialDocs: customOfficialDocs.slice(0, 6),
       };
 
-      const res = await fetch('/api/tutor/diagnose', {
+      const res = await apiFetch('/api/tutor/diagnose', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -870,6 +896,8 @@ export function TutorView({
           text: data.tutorOpeningMessage,
           timestamp: new Date().toISOString(),
           officialSources: Array.isArray(data.officialSources) ? data.officialSources : undefined,
+          groundingStatus: data.groundingStatus,
+          unverifiedWarning: data.unverifiedWarning,
         },
       ]);
     } catch (err) {
@@ -968,7 +996,7 @@ export function TutorView({
         };
       });
 
-      const res = await fetch('/api/tutor/chat', {
+      const res = await apiFetch('/api/tutor/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1048,6 +1076,8 @@ export function TutorView({
         guidedQuestion: data.guidedQuestion,
         guidedQuestions: Array.isArray(data.guidedQuestions) ? data.guidedQuestions : undefined,
         officialSources: Array.isArray(data.officialSources) ? data.officialSources : undefined,
+        groundingStatus: data.groundingStatus,
+        unverifiedWarning: data.unverifiedWarning,
       };
       onAppendMessages([tutorMsg]);
     } catch (err) {
@@ -1061,6 +1091,22 @@ export function TutorView({
       setIsSending(false);
     }
   };
+
+  useEffect(() => {
+    if (!pendingPromptRequest) return;
+    if (lastConsumedPromptIdRef.current === pendingPromptRequest.id) return;
+    lastConsumedPromptIdRef.current = pendingPromptRequest.id;
+    setActiveTab('chat');
+    if (
+      pendingPromptRequest.subjectId &&
+      state.subjects.some((s) => s.id === pendingPromptRequest.subjectId)
+    ) {
+      setSelectedSubjectId(pendingPromptRequest.subjectId);
+    }
+    setMode('socratic');
+    void sendMessage(pendingPromptRequest.prompt, pendingPromptRequest.subjectId, 'socratic');
+    onConsumePendingPrompt?.();
+  }, [pendingPromptRequest]);
 
   const handleGenerateDetailedExplanation = async (
     overrideTopic?: string,
@@ -1162,7 +1208,7 @@ export function TutorView({
         topic: String(l.topic ?? '').slice(0, 100),
       }));
 
-      const res = await fetch('/api/tutor/explain-subject', {
+      const res = await apiFetch('/api/tutor/explain-subject', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1183,13 +1229,10 @@ export function TutorView({
         }),
       });
 
-      const rawRespText = await res.text();
-      let data: Record<string, unknown> = {};
-      try {
-        data = rawRespText ? (JSON.parse(rawRespText) as Record<string, unknown>) : {};
-      } catch {
-        data = {};
-      }
+      const data = await safeReadJsonResponse<Record<string, unknown>>(
+        res,
+        `Não foi possível ler a explicação detalhada (HTTP ${res.status}).`
+      );
 
       if (!res.ok) {
         if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
@@ -1322,7 +1365,7 @@ export function TutorView({
         .slice(0, 5)
         .map((w) => ({ topic: w.topic, evidence: w.evidence }));
 
-      const res = await fetch('/api/tutor/review-session', {
+      const res = await apiFetch('/api/tutor/review-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1688,6 +1731,8 @@ export function TutorView({
     chosenIndex: number;
     answeredWithDoubt?: boolean;
     savedTrapToStudy?: boolean;
+    selectedRootCause?: ErrorRootCause;
+    onSelectRootCause?: (cause: ErrorRootCause) => void;
     onFlagDoubt: () => void;
     onSaveTrap: () => void;
     onSaveAndTrainVariation?: () => void;
@@ -1698,6 +1743,8 @@ export function TutorView({
       chosenIndex,
       answeredWithDoubt,
       savedTrapToStudy,
+      selectedRootCause,
+      onSelectRootCause,
       onFlagDoubt,
       onSaveTrap,
       onSaveAndTrainVariation,
@@ -1760,6 +1807,36 @@ export function TutorView({
           <div className="rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-amber-950 dark:text-amber-200">
             <span className="font-semibold">3. Pegadinha de Prova / Regra de Ouro: </span>
             <span className="whitespace-pre-wrap break-words">{q.goldenRule}</span>
+          </div>
+        )}
+
+        {needsRemediation && onSelectRootCause && (
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-3 py-2 space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+              Causa raiz deste erro / dúvida (alimenta sua aba de Revisão):
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {(['conceito', 'pegadinha', 'confusao_servicos', 'atencao'] as ErrorRootCause[]).map(
+                (cause) => {
+                  const meta = ERROR_ROOT_CAUSE_META[cause];
+                  const active = selectedRootCause === cause;
+                  return (
+                    <button
+                      key={cause}
+                      type="button"
+                      onClick={() => onSelectRootCause(cause)}
+                      className={`px-2 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                        active
+                          ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:border-blue-400'
+                      }`}
+                    >
+                      {meta.shortLabel}
+                    </button>
+                  );
+                }
+              )}
+            </div>
           </div>
         )}
 
@@ -1857,7 +1934,7 @@ export function TutorView({
     setShowOfficialDocsPanel(true);
 
     try {
-      const res = await fetch('/api/tutor/official-docs', {
+      const res = await apiFetch('/api/tutor/official-docs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2543,7 +2620,7 @@ export function TutorView({
           </button>
         </div>
 
-        <div className="flex items-center gap-2 px-2">
+        <div className="flex flex-wrap items-center gap-2 px-2">
           <label
             htmlFor="tutor-global-subject"
             className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
@@ -2569,6 +2646,17 @@ export function TutorView({
               </option>
             ))}
           </select>
+
+          {onOpenSimulado && (
+            <button
+              type="button"
+              onClick={onOpenSimulado}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 hover:bg-blue-100 dark:hover:bg-blue-950/70 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <ClipboardCheck className="h-3.5 w-3.5" />
+              <span>Simulado cronometrado</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -3129,6 +3217,60 @@ export function TutorView({
               )}
             </div>
 
+            {/* Curated Confusable Service Pairs for Active Exam */}
+            {(() => {
+              const activeExamCode = extractExamCode(activeAdaptiveCertKey);
+              const curatedPairs = activeExamCode
+                ? CURATED_CONFUSABLE_SERVICE_PAIRS[activeExamCode]
+                : [];
+              if (curatedPairs.length === 0) return null;
+              return (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                        <Scale className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+                        <span>Pares confundíveis em foco ({activeExamCode})</span>
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Comparativo direto para evitar erro por confusão entre serviços parecidos.
+                      </p>
+                    </div>
+                    {onOpenSimulado && (
+                      <button
+                        type="button"
+                        onClick={onOpenSimulado}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+                      >
+                        <span>Testar no simulado</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {curatedPairs.map((pair, idx) => (
+                      <div
+                        key={`${pair.conceptA}-${pair.conceptB}-${idx}`}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3.5 space-y-1.5"
+                      >
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {pair.conceptA}{' '}
+                          <span className="text-slate-400 font-normal">×</span>{' '}
+                          {pair.conceptB}
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                          {pair.difference}
+                        </p>
+                        <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                          Pegadinha de prova: {pair.examTrap}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
+
             {pendingJob && pendingJob.kind === 'tutor_review' && (
               <div className="bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 rounded-xl p-4 flex items-center justify-between gap-3 text-xs sm:text-sm text-blue-900 dark:text-blue-200">
                 <span className="inline-flex items-center gap-2">
@@ -3297,6 +3439,20 @@ export function TutorView({
                     </div>
                   </div>
 
+                  {(activeReview.groundingStatus === 'unverified' ||
+                    !(activeReview.officialSources && activeReview.officialSources.length > 0)) && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
+                      <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <span className="font-semibold">Não verificado: </span>
+                        <span>
+                          {activeReview.unverifiedWarning ||
+                            'Esta sessão foi gerada sem fontes oficiais verificadas anexadas. Confira na documentação oficial antes da prova.'}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {activeReview.overview && (
                     <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
                       {activeReview.overview}
@@ -3325,28 +3481,50 @@ export function TutorView({
                     </div>
                   )}
 
-                  {/* Confusion Pairs */}
-                  {activeReview.confusionPairs.length > 0 && (
-                    <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-                      <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                        Não confunda
-                      </h3>
-                      <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
-                        {activeReview.confusionPairs.map((pair, idx) => (
-                          <div key={idx} className="p-3.5 space-y-1">
-                            <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {pair.conceptA}{' '}
-                              <span className="text-slate-400 font-normal">vs</span>{' '}
-                              {pair.conceptB}
+                  {/* Confusion Pairs (AI + Curated Exam Pairs) */}
+                  {(() => {
+                    const activeExamCode = extractExamCode(activeAdaptiveCertKey);
+                    const curatedPairs = activeExamCode
+                      ? CURATED_CONFUSABLE_SERVICE_PAIRS[activeExamCode]
+                      : [];
+                    const mergedPairs = [...activeReview.confusionPairs];
+                    for (const cp of curatedPairs) {
+                      const alreadyPresent = mergedPairs.some(
+                        (p) =>
+                          p.conceptA.toLowerCase() === cp.conceptA.toLowerCase() &&
+                          p.conceptB.toLowerCase() === cp.conceptB.toLowerCase()
+                      );
+                      if (!alreadyPresent) {
+                        mergedPairs.push({
+                          conceptA: cp.conceptA,
+                          conceptB: cp.conceptB,
+                          difference: `${cp.difference} (${cp.examTrap})`,
+                        });
+                      }
+                    }
+                    if (mergedPairs.length === 0) return null;
+                    return (
+                      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                        <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                          Não confunda
+                        </h3>
+                        <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+                          {mergedPairs.map((pair, idx) => (
+                            <div key={idx} className="p-3.5 space-y-1">
+                              <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                {pair.conceptA}{' '}
+                                <span className="text-slate-400 font-normal">vs</span>{' '}
+                                {pair.conceptB}
+                              </div>
+                              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                                {pair.difference}
+                              </p>
                             </div>
-                            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                              {pair.difference}
-                            </p>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* Active Recall Questions */}
                   {activeReview.recallQuestions.length > 0 && (
@@ -3577,6 +3755,24 @@ export function TutorView({
                                     chosenIndex: chosen,
                                     answeredWithDoubt: reviewDoubtKeys.has(qKey),
                                     savedTrapToStudy: reviewSavedTrapKeys.has(qKey),
+                                    selectedRootCause: questionRootCauses[qKey],
+                                    onSelectRootCause: (cause) => {
+                                      setQuestionRootCauses((prev) => ({ ...prev, [qKey]: cause }));
+                                      onRecordQuestionOutcome({
+                                        certCode: activeAdaptiveCertKey,
+                                        subjectId: activeReview.subjectId || activeSubject?.id || '',
+                                        domain: qItem.domain || 'Revisão do Exame',
+                                        subtopic: qItem.subtopic || qItem.focusLabel || 'Cenário Situacional',
+                                        isCorrect: chosen === qItem.correctIndex,
+                                        withDoubt: reviewDoubtKeys.has(qKey),
+                                        rootCause: cause,
+                                        company: qItem.scenarioCompany,
+                                        questionSummary: qItem.question,
+                                        goldenRule: qItem.goldenRule,
+                                        chosenOptionText: qItem.options[chosen],
+                                        correctOptionText: qItem.options[qItem.correctIndex],
+                                      });
+                                    },
                                     onFlagDoubt: () =>
                                       handleFlagReviewQuizDoubt(
                                         qKey,
@@ -4159,6 +4355,15 @@ export function TutorView({
                       <h2 className="font-display text-xl sm:text-2xl font-semibold text-slate-900 dark:text-slate-100 text-balance">
                         Aula {String(activeLesson.lessonNumber).padStart(2, '0')} — {activeLesson.title}
                       </h2>
+                      {(activeLesson.groundingStatus === 'unverified' ||
+                        !(activeLesson.officialSources && activeLesson.officialSources.length > 0)) && (
+                        <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-md">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            Não verificado — {activeLesson.unverifiedWarning || 'sem fonte oficial vinculada nesta aula.'}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -4621,6 +4826,34 @@ export function TutorView({
                           <strong className="font-medium">Plano:</strong> {wp.actionPlan}
                         </p>
 
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          {wp.rootCause && (
+                            <span className="inline-flex items-center px-2 py-0.5 font-medium rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300">
+                              Causa raiz: {ERROR_ROOT_CAUSE_META[wp.rootCause].shortLabel}
+                            </span>
+                          )}
+                          {onUpdateWeakPointRootCause && (
+                            <select
+                              aria-label={`Classificar causa raiz de ${wp.topic}`}
+                              value={wp.rootCause ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value as ErrorRootCause | '';
+                                if (val) onUpdateWeakPointRootCause(wp.id, val);
+                              }}
+                              className="rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2 py-0.5 text-[11px] text-slate-700 dark:text-slate-300"
+                            >
+                              <option value="">Classificar causa raiz...</option>
+                              {(['conceito', 'pegadinha', 'confusao_servicos', 'atencao'] as ErrorRootCause[]).map(
+                                (cause) => (
+                                  <option key={cause} value={cause}>
+                                    {ERROR_ROOT_CAUSE_META[cause].label}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          )}
+                        </div>
+
                         <div className="pt-1 flex flex-wrap items-center gap-2">
                           <button
                             type="button"
@@ -4838,8 +5071,22 @@ export function TutorView({
                       msg.role === 'user' ? 'items-end' : 'items-start'
                     }`}
                   >
-                    <div className="text-xs text-slate-400 dark:text-slate-500 mb-1">
-                      {msg.role === 'user' ? 'Você' : 'Professor Particular'}
+                    <div className="flex items-center gap-2 text-xs text-slate-400 dark:text-slate-500 mb-1">
+                      <span>{msg.role === 'user' ? 'Você' : 'Professor Particular'}</span>
+                      {msg.role === 'tutor' &&
+                        (msg.groundingStatus === 'unverified' ||
+                          !(msg.officialSources && msg.officialSources.length > 0)) && (
+                          <span
+                            title={
+                              msg.unverifiedWarning ||
+                              'Resposta sem fonte oficial vinculada nesta sessão.'
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded"
+                          >
+                            <ShieldAlert className="h-2.5 w-2.5 shrink-0" />
+                            <span>Não verificado</span>
+                          </span>
+                        )}
                     </div>
                     <div
                       className={`max-w-[88%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap break-words ${
@@ -4946,6 +5193,25 @@ export function TutorView({
                                 chosenIndex: chosen,
                                 answeredWithDoubt: gq.answeredWithDoubt,
                                 savedTrapToStudy: gq.savedTrapToStudy,
+                                selectedRootCause: questionRootCauses[msg.id],
+                                onSelectRootCause: (cause) => {
+                                  setQuestionRootCauses((prev) => ({ ...prev, [msg.id]: cause }));
+                                  const subj = activeSubject ?? matchedCertSubject ?? state.subjects[0];
+                                  onRecordQuestionOutcome({
+                                    certCode: activeAdaptiveCertKey,
+                                    subjectId: subj?.id ?? '',
+                                    domain: gq.domain || 'Geral do Exame',
+                                    subtopic: gq.subtopic || gq.focusLabel || 'Cenário Situacional',
+                                    isCorrect,
+                                    withDoubt: gq.answeredWithDoubt,
+                                    rootCause: cause,
+                                    company: gq.scenarioCompany,
+                                    questionSummary: gq.question,
+                                    goldenRule: gq.goldenRule,
+                                    chosenOptionText: gq.options[chosen],
+                                    correctOptionText: gq.options[gq.correctIndex],
+                                  });
+                                },
                                 onFlagDoubt: () => handleFlagChatDoubt(msg.id, gq),
                                 onSaveTrap: () => handleSaveChatTrap(msg.id, gq, chosen),
                                 onSaveAndTrainVariation: isLatestMessage
@@ -5116,6 +5382,28 @@ export function TutorView({
                                         chosenIndex: chosen,
                                         answeredWithDoubt: gq.answeredWithDoubt,
                                         savedTrapToStudy: gq.savedTrapToStudy,
+                                        selectedRootCause: questionRootCauses[`${msg.id}-${qIdx}`],
+                                        onSelectRootCause: (cause) => {
+                                          const rk = `${msg.id}-${qIdx}`;
+                                          setQuestionRootCauses((prev) => ({ ...prev, [rk]: cause }));
+                                          const subj =
+                                            activeSubject ?? matchedCertSubject ?? state.subjects[0];
+                                          onRecordQuestionOutcome({
+                                            certCode: activeAdaptiveCertKey,
+                                            subjectId: subj?.id ?? '',
+                                            domain: gq.domain || 'Geral do Exame',
+                                            subtopic:
+                                              gq.subtopic || gq.focusLabel || 'Cenário Situacional',
+                                            isCorrect,
+                                            withDoubt: gq.answeredWithDoubt,
+                                            rootCause: cause,
+                                            company: gq.scenarioCompany,
+                                            questionSummary: gq.question,
+                                            goldenRule: gq.goldenRule,
+                                            chosenOptionText: gq.options[chosen],
+                                            correctOptionText: gq.options[gq.correctIndex],
+                                          });
+                                        },
                                         onFlagDoubt: () => handleFlagChatDoubt(msg.id, gq, qIdx),
                                         onSaveTrap: () =>
                                           handleSaveChatTrap(msg.id, gq, chosen, qIdx),

@@ -1,7 +1,15 @@
-import type { TopicMasteryRecord, TutorMessage, WeakPointRecord } from '../types/study.ts';
+import type {
+  ErrorRootCause,
+  MockExamAttempt,
+  MockExamDomainBreakdown,
+  TopicMasteryRecord,
+  TutorMessage,
+  WeakPointRecord,
+} from '../types/study.ts';
 
 export type MicrosoftExamCode = 'AZ-900' | 'SC-200' | 'SC-300' | 'AZ-500' | 'SC-401' | 'SC-100';
-export type SupportedExamCode = MicrosoftExamCode | 'C|SA';
+export type CompTIAExamCode = 'Security+' | 'CySA+';
+export type SupportedExamCode = MicrosoftExamCode | 'C|SA' | CompTIAExamCode;
 
 export interface ExamDomainBlueprint {
   domain: string;
@@ -13,8 +21,8 @@ export interface ExamDomainBlueprint {
 export interface ExamBlueprint {
   code: SupportedExamCode;
   officialTitle: string;
-  provider: 'Microsoft' | 'EC-Council';
-  scenarioStyle: 'microsoft_csirt' | 'microsoft_role' | 'eccouncil_soc';
+  provider: 'Microsoft' | 'EC-Council' | 'CompTIA';
+  scenarioStyle: 'microsoft_csirt' | 'microsoft_role' | 'eccouncil_soc' | 'comptia_security';
   domains: ExamDomainBlueprint[];
   fictitiousCompanies: readonly string[];
 }
@@ -41,6 +49,15 @@ export const ECCOUNCIL_FICTITIOUS_COMPANIES = [
   'Atlas Retail Group',
   'Boreal Cloud Corp',
   'Orion Maritime',
+] as const;
+
+export const COMPTIA_FICTITIOUS_COMPANIES = [
+  'Northstar Financial',
+  'Apex Manufacturing',
+  'Cascade Health',
+  'Vertex Cloud Systems',
+  'Harbor Logistics',
+  'Silverline Energy',
 ] as const;
 
 export const MICROSOFT_EXAM_DOMAINS: Record<MicrosoftExamCode, ExamDomainBlueprint[]> = {
@@ -338,6 +355,99 @@ export const ECCOUNCIL_CSA_DOMAINS: ExamDomainBlueprint[] = [
   },
 ];
 
+export const COMPTIA_EXAM_DOMAINS: Record<CompTIAExamCode, ExamDomainBlueprint[]> = {
+  'Security+': [
+    {
+      domain: '1.0 General Security Concepts',
+      weightLabel: '12%',
+      weightPct: 12,
+      subtopics: [
+        'Tipos e funções de controles de segurança (Technical/Managerial/Operational/Physical e Preventive/Detective/Compensating)',
+        'Zero Trust Architecture (Control Plane vs Data Plane, Policy Engine, Policy Enforcement Point) e Deception',
+        'PKI, criptografia simétrica vs assimétrica, certificados digitais e gerenciamento de chaves',
+      ],
+    },
+    {
+      domain: '2.0 Threats, Vulnerabilities, and Mitigations',
+      weightLabel: '22%',
+      weightPct: 22,
+      subtopics: [
+        'Engenharia social, BEC, watering hole e ataques criptográficos/aplicacionais (SQLi, XSS, CSRF, SSRF)',
+        'Tipos de vulnerabilidades (race condition, memory leak, zero-day, misconfiguration) e mitigação por segmentação/hardening',
+        'Indicadores de comprometimento (IoCs) e movimentação pós-exploração em endpoints e rede',
+      ],
+    },
+    {
+      domain: '3.0 Security Architecture',
+      weightLabel: '18%',
+      weightPct: 18,
+      subtopics: [
+        'Modelos em nuvem, responsabilidade compartilhada, containers/serverless e infraestrutura como código (IaC)',
+        'Segmentação de rede (VLAN, NAC, SD-WAN, SASE, Zero Trust Network Access) e alta disponibilidade (RTO/RPO/MTTR)',
+      ],
+    },
+    {
+      domain: '4.0 Security Operations',
+      weightLabel: '28%',
+      weightPct: 28,
+      subtopics: [
+        'Hardening de ativos, gerenciamento de vulnerabilidades (CVSS, validação vs falso positivo) e patch management',
+        'Monitoramento SIEM/SOAR, EDR/XDR, DLP, IAM (SSO, SAML, OIDC, OAuth, PAM) e resposta a incidentes (NIST)',
+        'Forense digital (cadeia de custódia, preservação de evidências voláteis e hashes)',
+      ],
+    },
+    {
+      domain: '5.0 Security Program Management and Oversight',
+      weightLabel: '20%',
+      weightPct: 20,
+      subtopics: [
+        'Governança de segurança, políticas (AUP, SLA/MOA/NDA), frameworks (NIST CSF 2.0, ISO 27001) e privacidade (GDPR/LGPD)',
+        'Gestão de risco (SLE, ALE, ARO, qualitativo vs quantitativo), third-party risk e auditoria interna/externa',
+      ],
+    },
+  ],
+  'CySA+': [
+    {
+      domain: '1.0 Security Operations',
+      weightLabel: '33%',
+      weightPct: 33,
+      subtopics: [
+        'Arquitetura de monitoramento contínuo, ingestão e correlação de telemetria (SIEM, SOAR, EDR, NDR)',
+        'Threat Hunting proativo (hipóteses baseadas em TTPs MITRE ATT&CK), análise de tráfego/DNS/HTTP e detecção de anomalias',
+        'Enriquecimento com Threat Intelligence (STIX/TAXII, Diamond Model, feeds TLP) e redução de falsos positivos',
+      ],
+    },
+    {
+      domain: '2.0 Vulnerability Management',
+      weightLabel: '30%',
+      weightPct: 30,
+      subtopics: [
+        'Escopo de varreduras (credentialed vs non-credentialed, ativo vs passivo) e interpretação de métricas CVSS v3.1/v4.0',
+        'Priorização baseada em risco (KEV/exploit ativo, criticidade de ativo, exposição na internet) e controles compensatórios',
+        'Análise de saída de ferramentas (Nmap, Nessus, Qualys, Burp Suite, SAST/DAST/SBOM) e remediação coordenada',
+      ],
+    },
+    {
+      domain: '3.0 Incident Response and Management',
+      weightLabel: '20%',
+      weightPct: 20,
+      subtopics: [
+        'Fases de resposta a incidentes (NIST SP 800-61r2: Preparation, Detection & Analysis, Containment/Eradication/Recovery, Post-Incident)',
+        'Contenção (isolamento de host, segmentação, revogação de tokens), preservação forense e ordem de volatilidade',
+      ],
+    },
+    {
+      domain: '4.0 Reporting and Communication',
+      weightLabel: '17%',
+      weightPct: 17,
+      subtopics: [
+        'Comunicação de vulnerabilidades e incidentes para públicos técnicos vs executivos (SLAs, KPIs, KRI, MTTD/MTTR)',
+        'Planos de ação, rastreamento de remediação, tratamento de exceções formais e lições aprendidas',
+      ],
+    },
+  ],
+};
+
 export const EXAM_BLUEPRINTS: Record<SupportedExamCode, ExamBlueprint> = {
   'SC-200': {
     code: 'SC-200',
@@ -395,6 +505,22 @@ export const EXAM_BLUEPRINTS: Record<SupportedExamCode, ExamBlueprint> = {
     domains: MICROSOFT_EXAM_DOMAINS['SC-100'],
     fictitiousCompanies: MICROSOFT_FICTITIOUS_COMPANIES,
   },
+  'Security+': {
+    code: 'Security+',
+    officialTitle: 'CompTIA Security+ (SY0-701)',
+    provider: 'CompTIA',
+    scenarioStyle: 'comptia_security',
+    domains: COMPTIA_EXAM_DOMAINS['Security+'],
+    fictitiousCompanies: COMPTIA_FICTITIOUS_COMPANIES,
+  },
+  'CySA+': {
+    code: 'CySA+',
+    officialTitle: 'CompTIA CySA+ (CS0-003)',
+    provider: 'CompTIA',
+    scenarioStyle: 'comptia_security',
+    domains: COMPTIA_EXAM_DOMAINS['CySA+'],
+    fictitiousCompanies: COMPTIA_FICTITIOUS_COMPANIES,
+  },
 };
 
 export function extractMicrosoftExamCode(input: string): MicrosoftExamCode | null {
@@ -429,6 +555,21 @@ export function extractExamCode(input: string): SupportedExamCode | null {
     /\bC\|?SA\b/.test(rawUpper)
   ) {
     return 'C|SA';
+  }
+  if (
+    norm.includes('SY0701') ||
+    norm.includes('SECURITYPLUS') ||
+    rawUpper.includes('SECURITY+') ||
+    /\bSEC\+/.test(rawUpper)
+  ) {
+    return 'Security+';
+  }
+  if (
+    norm.includes('CS0003') ||
+    norm.includes('CYSA') ||
+    rawUpper.includes('CYSA+')
+  ) {
+    return 'CySA+';
   }
   return null;
 }
@@ -484,10 +625,16 @@ export function extractRecentCompaniesFromMessages(messages: TutorMessage[] = []
   const seen = new Set<string>();
   const recent = messages.slice(-12);
 
+  const allCompanies = [
+    ...MICROSOFT_FICTITIOUS_COMPANIES,
+    ...ECCOUNCIL_FICTITIOUS_COMPANIES,
+    ...COMPTIA_FICTITIOUS_COMPANIES,
+  ];
+
   const checkText = (txt?: string) => {
     if (!txt) return;
     const lower = txt.toLowerCase();
-    for (const company of MICROSOFT_FICTITIOUS_COMPANIES) {
+    for (const company of allCompanies) {
       if (lower.includes(company.toLowerCase()) && !seen.has(company)) {
         seen.add(company);
         found.push(company);
@@ -967,4 +1114,548 @@ export function getBlueprintCoverage(params: {
 
   return { blueprint, domains };
 }
+
+// ---------------------------------------------------------------------------
+// FASE 4: Causas-Raiz, Pares Confundíveis, Distribuição de Blueprint e Relatório
+// ---------------------------------------------------------------------------
+
+export const ERROR_ROOT_CAUSE_META: Record<
+  ErrorRootCause,
+  {
+    label: string;
+    shortLabel: string;
+    description: string;
+    remedyHint: string;
+  }
+> = {
+  conceito: {
+    label: 'Lacuna de conceito',
+    shortLabel: 'Conceito',
+    description: 'Faltou dominar a arquitetura, pré-requisito ou comportamento nativo do serviço.',
+    remedyHint: 'Revisar a fonte oficial no Tutor e criar flashcard do princípio central.',
+  },
+  pegadinha: {
+    label: 'Pegadinha de enunciado',
+    shortLabel: 'Pegadinha',
+    description: 'Havia restrição sutil no enunciado (menor custo, menor esforço, ordem de ação ou exceção).',
+    remedyHint: 'Destacar as restrições do cenário antes de ler as 4 alternativas.',
+  },
+  confusao_servicos: {
+    label: 'Confusão entre serviços parecidos',
+    shortLabel: 'Serviços parecidos',
+    description: 'Trocou ferramentas ou políticas com nomes próximos (ex.: Defender for Endpoint × Cloud Apps, Analytics Rule × Automation Rule).',
+    remedyHint: 'Comparar escopo, gatilho e plano de atuação na tabela "Não confunda".',
+  },
+  atencao: {
+    label: 'Falta de atenção / pressa',
+    shortLabel: 'Atenção',
+    description: 'Sabia o conteúdo, mas leu rápido demais ou inverteu a alternativa correta.',
+    remedyHint: 'Confirmar a pergunta final (ex.: NÃO, PRIMEIRO, MAIS ECONÔMICO) antes de marcar.',
+  },
+};
+
+export interface ConfusableServicePair {
+  examCode: SupportedExamCode;
+  conceptA: string;
+  conceptB: string;
+  difference: string;
+  examTrap: string;
+}
+
+export const CURATED_CONFUSABLE_SERVICE_PAIRS: Record<
+  SupportedExamCode,
+  ConfusableServicePair[]
+> = {
+  'SC-200': [
+    {
+      examCode: 'SC-200',
+      conceptA: 'Microsoft Defender for Endpoint',
+      conceptB: 'Microsoft Defender for Cloud Apps',
+      difference:
+        'Defender for Endpoint protege dispositivos/hosts (EDR, Live Response, isolamento de máquina, ASR). Defender for Cloud Apps é CASB para aplicativos SaaS, Shadow IT, governança OAuth e políticas de sessão em apps na nuvem.',
+      examTrap:
+        'Para bloquear download em app SaaS não gerenciado ou revogar app OAuth malicioso → Defender for Cloud Apps. Para isolar workstation ou coletar pacote de investigação de processo → Defender for Endpoint.',
+    },
+    {
+      examCode: 'SC-200',
+      conceptA: 'Sentinel Analytics Rule',
+      conceptB: 'Sentinel Automation Rule',
+      difference:
+        'Analytics Rule detecta ameaças via KQL/Fusion/NRT e cria alertas/incidentes. Automation Rule reage a alertas/incidentes já gerados para triagem leve (mudar severidade, atribuir dono, fechar falso positivo) ou disparar Playbooks.',
+      examTrap:
+        'Se o cenário pede correlacionar logs em KQL para gerar incidente → Analytics Rule. Se o incidente já existe e precisa de triagem automática sem código ou acionar Logic App → Automation Rule.',
+    },
+    {
+      examCode: 'SC-200',
+      conceptA: 'Sentinel Basic / Auxiliary Logs',
+      conceptB: 'Sentinel Analytics Logs',
+      difference:
+        'Analytics Logs habilitam regras de detecção agendadas/NRT, alertas e retenção interativa completa. Basic/Auxiliary Logs reduzem custo de ingestão para logs verbosos, mas têm consultas KQL limitadas e não rodam Analytics Rules completas.',
+      examTrap:
+        'Para reduzir custo de logs de alto volume usados apenas em hunting esporádico → Basic/Auxiliary Logs. Para detecção em tempo quase real → Analytics Logs.',
+    },
+  ],
+  'SC-300': [
+    {
+      examCode: 'SC-300',
+      conceptA: 'Entra Connect Sync',
+      conceptB: 'Entra Cloud Sync',
+      difference:
+        'Entra Connect Sync usa servidor local com banco SQL/rules editor completo (suporta device writeback e filtragem complexa). Entra Cloud Sync usa agente leve na nuvem ideal para múltiplas florestas AD desconectadas.',
+      examTrap:
+        'Multi-floresta AD desconectada sem conectividade entre si → Entra Cloud Sync. Necessidade de Exchange hybrid writeback avançado ou sincronização de dispositivos híbridos complexa → Entra Connect Sync.',
+    },
+    {
+      examCode: 'SC-300',
+      conceptA: 'Sign-in Risk Policy',
+      conceptB: 'User Risk Policy',
+      difference:
+        'Sign-in Risk avalia a probabilidade da tentativa atual de login ser ilegítima (pede MFA ou bloqueia sessão). User Risk indica conta comprometida (exige troca segura de senha ou remediação de credencial).',
+      examTrap:
+        'Credenciais vazadas na dark web → User Risk (exigir password change / revogar). IP anômalo em uma sessão específica → Sign-in Risk (exigir MFA forte).',
+    },
+  ],
+  'AZ-500': [
+    {
+      examCode: 'AZ-500',
+      conceptA: 'Private Endpoint (Private Link)',
+      conceptB: 'Service Endpoint',
+      difference:
+        'Private Endpoint atribui um IP privado da sua VNet ao recurso PaaS (acessível inclusive via VPN/ExpressRoute on-premises). Service Endpoint roteia o tráfego para o IP público do serviço via backbone Azure sem dar IP privado.',
+      examTrap:
+        'Se usuários on-premises ou via VNet peering precisarem acessar Storage/SQL exclusivamente por IP privado sem exposição pública → Private Endpoint.',
+    },
+    {
+      examCode: 'AZ-500',
+      conceptA: 'Key Vault RBAC (Data Plane)',
+      conceptB: 'Key Vault Access Policies (legado)',
+      difference:
+        'Azure RBAC permite granularidade por recurso/segredo individual via IAM do Azure e PIM. Access Policies aplicam permissões amplas no cofre inteiro.',
+      examTrap:
+        'Menor privilégio para acessar apenas UM segredo específico no Key Vault → Azure RBAC no plano de dados (modelo recomendado).',
+    },
+  ],
+  'SC-401': [
+    {
+      examCode: 'SC-401',
+      conceptA: 'Sensitivity Labels',
+      conceptB: 'Retention Labels',
+      difference:
+        'Sensitivity Labels classificam e protegem confidencialidade (criptografia RMS, marca d’água, acesso externo). Retention Labels controlam ciclo de vida e conformidade (manter ou excluir após período / Imutabilidade Records).',
+      examTrap:
+        'Impedir que arquivo seja aberto fora da empresa → Sensitivity Label. Impedir que documento fiscal seja apagado por 5 anos → Retention Label.',
+    },
+    {
+      examCode: 'SC-401',
+      conceptA: 'Exact Data Match (EDM)',
+      conceptB: 'Trainable Classifiers',
+      difference:
+        'EDM compara campos estruturados contra uma base tabular exata (CPFs, clientes reais da empresa) com baixíssimo falso positivo. Trainable Classifiers usam ML para identificar documentos não estruturados por contexto (contratos, código-fonte).',
+      examTrap:
+        'Detectar apenas clientes cadastrados no banco interno → EDM. Identificar minutas contratuais variadas sem padrão regex fixo → Trainable Classifier.',
+    },
+  ],
+  'SC-100': [
+    {
+      examCode: 'SC-100',
+      conceptA: 'Microsoft Defender CSPM',
+      conceptB: 'Azure Policy',
+      difference:
+        'Defender CSPM avalia postura multi-cloud, Attack Path Analysis e risco contextual contínuo. Azure Policy impõe governança declarativa (Audit, Deny, DeployIfNotExists) na criação/alteração de recursos no Azure.',
+      examTrap:
+        'Bloquear deploy de VM sem tag ou com disco não criptografado → Azure Policy (Deny). Descobrir cadeia de ataque combinando vulnerabilidade + exposição externa → Defender CSPM.',
+    },
+    {
+      examCode: 'SC-100',
+      conceptA: 'Workspace Único (Single Sentinel)',
+      conceptB: 'Multi-Workspace Sentinel',
+      difference:
+        'Workspace único simplifica correlação KQL, custo e gestão global. Multi-workspace só se justifica por soberania/residência de dados estrita (LGPD/GDPR regional) ou isolamento de tenants gerenciados (MSSP/Azure Lighthouse).',
+      examTrap:
+        'A arquitetura recomendada pela Microsoft prioriza o MENOR número de workspaces Sentinel possível; só fragmente por requisito legal ou fronteira de tenant.',
+    },
+  ],
+  'AZ-900': [
+    {
+      examCode: 'AZ-900',
+      conceptA: 'Azure Policy',
+      conceptB: 'Azure RBAC',
+      difference:
+        'Azure Policy controla o QUE pode existir no recurso (ex.: regiões permitidas, SKUs de VM). Azure RBAC controla QUEM pode executar ações (Owner, Contributor, Reader).',
+      examTrap:
+        'Mesmo um Owner no RBAC é bloqueado por uma Azure Policy Deny ou por um Resource Lock CanNotDelete/ReadOnly.',
+    },
+    {
+      examCode: 'AZ-900',
+      conceptA: 'Azure Pricing Calculator',
+      conceptB: 'Azure TCO Calculator',
+      difference:
+        'Pricing Calculator estima o custo mensal de serviços Azure configurados. TCO Calculator compara o custo atual do datacenter on-premises vs migração para o Azure.',
+      examTrap:
+        'Justificar economia de migrar servidores locais para a nuvem para diretoria → TCO Calculator. Orçar uma arquitetura nova específica no Azure → Pricing Calculator.',
+    },
+  ],
+  'C|SA': [
+    {
+      examCode: 'C|SA',
+      conceptA: 'STIX',
+      conceptB: 'TAXII',
+      difference:
+        'STIX é o formato/linguagem estruturada JSON para descrever Threat Intelligence (IoCs, TTPs, atores). TAXII é o protocolo de transporte HTTPS usado para trocar pacotes STIX entre servidores e clientes.',
+      examTrap:
+        'O formato de representação dos dados de ameaça → STIX. O protocolo que transporta/distribui os feeds → TAXII.',
+    },
+    {
+      examCode: 'C|SA',
+      conceptA: 'Windows Event ID 4624 / 4625',
+      conceptB: 'Windows Event ID 4648',
+      difference:
+        '4624/4625 registram logon bem-sucedido/falho na conta alvo. 4648 registra tentativa de logon usando credenciais explícitas (ex.: RunAs, script ou movimento lateral especificando outra conta).',
+      examTrap:
+        'Muitos 4625 seguidos de um 4624 = brute force com sucesso. Processo rodando como usuário A tentando autenticar explicitamente como usuário B = 4648.',
+    },
+  ],
+  'Security+': [
+    {
+      examCode: 'Security+',
+      conceptA: 'Assinatura Digital (Chave Privada do Remetente)',
+      conceptB: 'Criptografia Assimétrica para Confidencialidade (Chave Pública do Destinatário)',
+      difference:
+        'Para assinar (autenticidade, integridade e não repúdio), cifra-se o hash com a CHAVE PRIVADA do remetente. Para enviar mensagem confidencial, cifra-se com a CHAVE PÚBLICA do destinatário.',
+      examTrap:
+        'Garantir não repúdio e integridade → assinar com chave privada do emissor. Garantir que só o receptor leia → cifrar com chave pública do receptor.',
+    },
+    {
+      examCode: 'Security+',
+      conceptA: 'Autenticação (OAuth 2.0 / OIDC) vs Autorização',
+      conceptB: 'SAML 2.0',
+      difference:
+        'SAML 2.0 usa XML para SSO corporativo web. OAuth 2.0 foca em autorização delegada (tokens JWT/Bearer para APIs) e OpenID Connect (OIDC) adiciona a camada de autenticação sobre o OAuth 2.0.',
+      examTrap:
+        'Conceder acesso a API sem expor senha → OAuth 2.0. SSO moderno em apps móveis/SPA com token JSON → OIDC.',
+    },
+  ],
+  'CySA+': [
+    {
+      examCode: 'CySA+',
+      conceptA: 'CVSS Base Score',
+      conceptB: 'CVSS Environmental / Threat Score',
+      difference:
+        'Base Score mede propriedades intrínsecas estáticas da CVE. Threat/Temporal e Environmental ajustam o risco pela existência de exploit ativo e criticidade/controles do ativo específico.',
+      examTrap:
+        'Uma CVE crítica sem exposição externa e atrás de controle compensatório pode ter prioridade menor que uma CVE alta com exploit ativo (KEV) em servidor exposto.',
+    },
+    {
+      examCode: 'CySA+',
+      conceptA: 'Credentialed Vulnerability Scan',
+      conceptB: 'Non-Credentialed Scan',
+      difference:
+        'Scan autenticado (credentialed) acessa registros locais, pacotes instalados e configs internas com muito menos falsos negativos. Non-credentialed enxerga apenas a superfície de rede externa.',
+      examTrap:
+        'Para identificar patches faltantes de SO e softwares locais com precisão → Credentialed Scan.',
+    },
+  ],
+};
+
+export interface BlueprintSlotAllocation {
+  domain: string;
+  weightLabel: string;
+  weightPct: number;
+  count: number;
+  subtopics: string[];
+}
+
+export function buildBlueprintExamDistribution(
+  examCode: SupportedExamCode,
+  totalQuestions: number
+): BlueprintSlotAllocation[] {
+  const blueprint = EXAM_BLUEPRINTS[examCode];
+  const domains = blueprint.domains;
+  const safeTotal = Math.max(1, Math.round(totalQuestions || 1));
+
+  if (domains.length === 0) return [];
+
+  const totalWeight = domains.reduce((sum, d) => sum + d.weightPct, 0) || 100;
+  const exactQuotas = domains.map((d, index) => {
+    const exact = (d.weightPct / totalWeight) * safeTotal;
+    const base = safeTotal >= domains.length ? Math.max(1, Math.floor(exact)) : Math.floor(exact);
+    return {
+      index,
+      domain: d,
+      exact,
+      base,
+      remainder: exact - Math.floor(exact),
+    };
+  });
+
+  // If min-1 floor caused sum > safeTotal (can happen when safeTotal == domains.length + small skew), trim largest base > 1
+  let currentSum = exactQuotas.reduce((s, q) => s + q.base, 0);
+  while (currentSum > safeTotal) {
+    const candidate = [...exactQuotas]
+      .filter((q) => q.base > 1)
+      .sort((a, b) => a.exact - a.base - (b.exact - b.base))[0];
+    if (!candidate) break;
+    candidate.base -= 1;
+    currentSum -= 1;
+  }
+
+  let remaining = safeTotal - currentSum;
+  if (remaining > 0) {
+    const byRemainder = [...exactQuotas].sort((a, b) => b.remainder - a.remainder);
+    for (let i = 0; i < remaining; i++) {
+      byRemainder[i % byRemainder.length].base += 1;
+    }
+  }
+
+  return exactQuotas.map((q) => ({
+    domain: q.domain.domain,
+    weightLabel: q.domain.weightLabel,
+    weightPct: q.domain.weightPct,
+    count: q.base,
+    subtopics: q.domain.subtopics,
+  }));
+}
+
+export interface MockExamTrendPoint {
+  attemptId: string;
+  completedAt: string;
+  scorePct: number;
+  avgSecondsPerQuestion: number;
+  totalQuestions: number;
+}
+
+export interface MockExamRecommendedTopic {
+  topic: string;
+  domain: string;
+  reason: string;
+  priorityScore: number;
+}
+
+export interface MockExamReportSummary {
+  scorePct: number;
+  correctCount: number;
+  totalQuestions: number;
+  avgSecondsPerQuestion: number;
+  domainBreakdown: MockExamDomainBreakdown[];
+  rootCauseCounts: Partial<Record<ErrorRootCause, number>>;
+  previousScorePct: number | null;
+  trendDeltaPct: number | null;
+  trendDirection: 'up' | 'down' | 'flat' | 'first';
+  attemptHistory: MockExamTrendPoint[];
+  recommendedNextTopics: MockExamRecommendedTopic[];
+}
+
+export function computeMockExamReport(params: {
+  attempt: MockExamAttempt;
+  pastAttempts?: MockExamAttempt[];
+  topicMastery?: TopicMasteryRecord[];
+  weakPoints?: WeakPointRecord[];
+}): MockExamReportSummary {
+  const { attempt } = params;
+  const examCode = extractExamCode(attempt.examCode) ?? attempt.examCode;
+  const blueprint = extractExamCode(attempt.examCode)
+    ? EXAM_BLUEPRINTS[extractExamCode(attempt.examCode)!]
+    : null;
+
+  const answerByIdx = new Map<number, (typeof attempt.answers)[number]>();
+  for (const ans of attempt.answers ?? []) {
+    answerByIdx.set(ans.questionIndex, ans);
+  }
+
+  const domainMap = new Map<
+    string,
+    { domain: string; weightPct: number; total: number; correct: number }
+  >();
+  if (blueprint) {
+    for (const d of blueprint.domains) {
+      domainMap.set(d.domain, {
+        domain: d.domain,
+        weightPct: d.weightPct,
+        total: 0,
+        correct: 0,
+      });
+    }
+  }
+
+  const rootCauseCounts: Partial<Record<ErrorRootCause, number>> = {};
+  const topicPriorityMap = new Map<string, MockExamRecommendedTopic>();
+
+  const questions = attempt.questions ?? [];
+  let correctCount = 0;
+  let totalAnswerSeconds = 0;
+  let answeredCount = 0;
+
+  questions.forEach((q, idx) => {
+    const ans = answerByIdx.get(idx);
+    const isCorrect = Boolean(ans?.isCorrect);
+    if (isCorrect) correctCount += 1;
+    if (ans && typeof ans.elapsedSeconds === 'number' && Number.isFinite(ans.elapsedSeconds)) {
+      totalAnswerSeconds += Math.max(0, ans.elapsedSeconds);
+      answeredCount += 1;
+    }
+    if (ans?.rootCause) {
+      rootCauseCounts[ans.rootCause] = (rootCauseCounts[ans.rootCause] ?? 0) + 1;
+    }
+
+    const domKey = q.domain || 'Domínio Geral';
+    const existingDom = domainMap.get(domKey) ?? {
+      domain: domKey,
+      weightPct:
+        blueprint?.domains.find((d) => d.domain.toLowerCase() === domKey.toLowerCase())
+          ?.weightPct ?? 25,
+      total: 0,
+      correct: 0,
+    };
+    existingDom.total += 1;
+    if (isCorrect) existingDom.correct += 1;
+    domainMap.set(domKey, existingDom);
+
+    if (!isCorrect || ans?.withDoubt) {
+      const subKey = normalizeTopicKey(q.subtopic || domKey);
+      const weightBoost = existingDom.weightPct / 10;
+      const errorBoost = !isCorrect ? 6 : 3;
+      const prev = topicPriorityMap.get(subKey);
+      const reason = !isCorrect
+        ? `Erro no simulado (${domKey}${ans?.rootCause ? ` · ${ERROR_ROOT_CAUSE_META[ans.rootCause].shortLabel}` : ''})`
+        : `Respondida com dúvida (${domKey})`;
+      topicPriorityMap.set(subKey, {
+        topic: q.subtopic || domKey,
+        domain: domKey,
+        reason,
+        priorityScore: (prev?.priorityScore ?? 0) + errorBoost + weightBoost,
+      });
+    }
+  });
+
+  // Factor persistent mastery gaps & weak points matching same subject/cert
+  for (const tm of params.topicMastery ?? []) {
+    const recExam = extractExamCode(tm.certCode);
+    const matchesExam =
+      (recExam && recExam === examCode) ||
+      (attempt.subjectId && tm.subjectId === attempt.subjectId);
+    if (!matchesExam || (tm.mastered && tm.consecutiveCorrect >= 2)) continue;
+    const subKey = normalizeTopicKey(tm.subtopic);
+    if (!subKey) continue;
+    const existing = topicPriorityMap.get(subKey);
+    const boost = tm.wrongCount * 3 + tm.doubtCount * 2 + Math.max(0, 2 - tm.consecutiveCorrect);
+    if (boost <= 0) continue;
+    topicPriorityMap.set(subKey, {
+      topic: existing?.topic || tm.subtopic,
+      domain: existing?.domain || tm.domain,
+      reason:
+        existing?.reason ||
+        `Gap acumulado (${tm.wrongCount} erro(s), ${tm.consecutiveCorrect}/2 seguidos)`,
+      priorityScore: (existing?.priorityScore ?? 0) + boost,
+    });
+  }
+
+  for (const wp of params.weakPoints ?? []) {
+    if (wp.severity === 'resolved') continue;
+    if (attempt.subjectId && wp.subjectId && wp.subjectId !== attempt.subjectId) continue;
+    const subKey = normalizeTopicKey(wp.topic);
+    if (!subKey) continue;
+    const existing = topicPriorityMap.get(subKey);
+    const boost = wp.severity === 'high' ? 4 : 2;
+    topicPriorityMap.set(subKey, {
+      topic: existing?.topic || wp.topic,
+      domain: existing?.domain || attempt.subjectName,
+      reason: existing?.reason || wp.evidence.slice(0, 90) || 'Ponto fraco em aberto',
+      priorityScore: (existing?.priorityScore ?? 0) + boost,
+    });
+  }
+
+  // Fallback if user aced 100% and had no gaps: suggest heaviest domain subtopics
+  if (topicPriorityMap.size < 3 && blueprint) {
+    const sortedDomains = [...blueprint.domains].sort((a, b) => b.weightPct - a.weightPct);
+    for (const d of sortedDomains) {
+      for (const st of d.subtopics) {
+        const k = normalizeTopicKey(st);
+        if (!topicPriorityMap.has(k)) {
+          topicPriorityMap.set(k, {
+            topic: st,
+            domain: d.domain,
+            reason: `Aprofundamento de domínio de maior peso (${d.weightLabel})`,
+            priorityScore: d.weightPct / 20,
+          });
+        }
+        if (topicPriorityMap.size >= 3) break;
+      }
+      if (topicPriorityMap.size >= 3) break;
+    }
+  }
+
+  const domainBreakdown: MockExamDomainBreakdown[] = Array.from(domainMap.values())
+    .filter((d) => d.total > 0)
+    .map((d) => ({
+      domain: d.domain,
+      weightPct: d.weightPct,
+      total: d.total,
+      correct: d.correct,
+      accuracyPct: Math.round((d.correct / d.total) * 100),
+    }));
+
+  const totalQuestions = Math.max(1, questions.length || attempt.totalQuestions || 1);
+  const scorePct = Math.round((correctCount / totalQuestions) * 100);
+  const avgSecondsPerQuestion =
+    answeredCount > 0
+      ? Math.round(totalAnswerSeconds / answeredCount)
+      : Math.round((attempt.elapsedSeconds || 0) / totalQuestions);
+
+  // Build chronological history for same examCode (including current attempt)
+  const sameExamMap = new Map<string, MockExamAttempt>();
+  for (const past of params.pastAttempts ?? []) {
+    const pCode = extractExamCode(past.examCode) ?? past.examCode;
+    if (pCode === examCode) {
+      sameExamMap.set(past.id, past);
+    }
+  }
+  sameExamMap.set(attempt.id, {
+    ...attempt,
+    scorePct,
+    avgSecondsPerQuestion,
+  });
+
+  const chronological = Array.from(sameExamMap.values()).sort(
+    (a, b) => Date.parse(a.completedAt || a.startedAt) - Date.parse(b.completedAt || b.startedAt)
+  );
+  const attemptHistory: MockExamTrendPoint[] = chronological.map((item) => ({
+    attemptId: item.id,
+    completedAt: item.completedAt || item.startedAt,
+    scorePct: item.scorePct,
+    avgSecondsPerQuestion: item.avgSecondsPerQuestion,
+    totalQuestions: item.totalQuestions,
+  }));
+
+  const currentIdx = chronological.findIndex((item) => item.id === attempt.id);
+  const previousAttempt = currentIdx > 0 ? chronological[currentIdx - 1] : null;
+  const previousScorePct = previousAttempt ? previousAttempt.scorePct : null;
+  const trendDeltaPct = previousScorePct !== null ? scorePct - previousScorePct : null;
+  const trendDirection: MockExamReportSummary['trendDirection'] =
+    trendDeltaPct === null
+      ? 'first'
+      : trendDeltaPct > 0
+        ? 'up'
+        : trendDeltaPct < 0
+          ? 'down'
+          : 'flat';
+
+  const recommendedNextTopics = Array.from(topicPriorityMap.values())
+    .sort((a, b) => b.priorityScore - a.priorityScore)
+    .slice(0, 3);
+
+  return {
+    scorePct,
+    correctCount,
+    totalQuestions,
+    avgSecondsPerQuestion,
+    domainBreakdown,
+    rootCauseCounts,
+    previousScorePct,
+    trendDeltaPct,
+    trendDirection,
+    attemptHistory,
+    recommendedNextTopics,
+  };
+}
+
 

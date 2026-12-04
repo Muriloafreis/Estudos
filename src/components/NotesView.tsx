@@ -1,10 +1,16 @@
-import { FileText, Plus, Search, Trash2 } from 'lucide-react';
+import { FileText, Layers, Plus, Search, Trash2 } from 'lucide-react';
 import { useState } from 'react';
-import { StudyNote, Subject } from '../types/study';
+import { Deck, StudyNote, Subject } from '../types/study';
+import {
+  FlashcardDraftItem,
+  generateFlashcardDraftsFromCornellNote,
+} from '../utils/cornellFlashcards';
+import { FlashcardDraftReviewModal } from './FlashcardDraftReviewModal';
 
 interface NotesViewProps {
   subjects: Subject[];
   notes: StudyNote[];
+  decks?: Deck[];
   selectedNoteId?: string | null;
   onSelectNote?: (noteId: string | null) => void;
   onAddNote: (subjectId: string, title: string) => StudyNote;
@@ -13,20 +19,32 @@ interface NotesViewProps {
     patch: Partial<Pick<StudyNote, 'title' | 'subjectId' | 'cues' | 'content' | 'summary'>>
   ) => void;
   onDeleteNote: (noteId: string) => void;
+  onSaveReviewedFlashcards?: (params: {
+    subjectId: string;
+    deckId?: string;
+    newDeckTitle?: string;
+    cards: Array<{ front: string; back: string; hint?: string }>;
+  }) => { deckId: string; addedCount: number };
+  onShowToast?: (msg: string) => void;
 }
 
 export function NotesView({
   subjects,
   notes,
+  decks = [],
   selectedNoteId,
   onSelectNote,
   onAddNote,
   onUpdateNote,
   onDeleteNote,
+  onSaveReviewedFlashcards,
+  onShowToast,
 }: NotesViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [subjectFilter, setSubjectFilter] = useState('all');
   const [localActiveNoteId, setLocalActiveNoteId] = useState<string | null>(notes[0]?.id ?? null);
+  const [flashcardDraftModalOpen, setFlashcardDraftModalOpen] = useState(false);
+  const [flashcardDrafts, setFlashcardDrafts] = useState<FlashcardDraftItem[]>([]);
 
   const activeNoteId = selectedNoteId !== undefined ? selectedNoteId : localActiveNoteId;
   const setActiveNoteId = (id: string | null) => {
@@ -55,6 +73,14 @@ export function NotesView({
     if (!subjId) return;
     const created = onAddNote(subjId, 'Nova anotação de estudo');
     setActiveNoteId(created.id);
+  };
+
+  const handleOpenCornellFlashcards = () => {
+    if (!activeNote) return;
+    const subjName = subjectMap.get(activeNote.subjectId)?.name ?? 'Estudos';
+    const drafts = generateFlashcardDraftsFromCornellNote(activeNote, subjName);
+    setFlashcardDrafts(drafts);
+    setFlashcardDraftModalOpen(true);
   };
 
   const wordCount = activeNote
@@ -202,18 +228,31 @@ export function NotesView({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  onDeleteNote(activeNote.id);
-                  setActiveNoteId(null);
-                }}
-                aria-label="Excluir anotação"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors self-start shrink-0"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Excluir</span>
-              </button>
+              <div className="flex items-center gap-2 self-start shrink-0">
+                {onSaveReviewedFlashcards && (
+                  <button
+                    type="button"
+                    onClick={handleOpenCornellFlashcards}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 hover:bg-blue-100 dark:hover:bg-blue-950/70 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>Gerar flashcards (1 clique)</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteNote(activeNote.id);
+                    setActiveNoteId(null);
+                  }}
+                  aria-label="Excluir anotação"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Excluir</span>
+                </button>
+              </div>
             </div>
 
             {/* Cornell Two-Column Body: Cues + Main Notes */}
@@ -261,6 +300,27 @@ export function NotesView({
           </div>
         )}
       </section>
+
+      {onSaveReviewedFlashcards && activeNote && (
+        <FlashcardDraftReviewModal
+          open={flashcardDraftModalOpen}
+          title="Revisar flashcards da anotação Cornell"
+          subtitle={`Extraído de "${activeNote.title || 'Anotação'}" — edite frente, verso ou desmarque antes de enviar para repetição espaçada (SM-2).`}
+          initialDrafts={flashcardDrafts}
+          subjects={subjects}
+          decks={decks}
+          defaultSubjectId={activeNote.subjectId}
+          defaultNewDeckTitle={`${subjectMap.get(activeNote.subjectId)?.name ?? 'Estudos'} · Anotações`}
+          onSave={(params) => {
+            const res = onSaveReviewedFlashcards(params);
+            onShowToast?.(
+              `${res.addedCount} ${res.addedCount === 1 ? 'flashcard salvo' : 'flashcards salvos'} para revisão SM-2!`
+            );
+          }}
+          onClose={() => setFlashcardDraftModalOpen(false)}
+        />
+      )}
     </div>
   );
 }
+

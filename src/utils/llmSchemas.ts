@@ -132,3 +132,8 @@ export const ChalkboardBoardResponseSchema = z.object({
   threeLineSummary: z.string().trim().min(1),
   memorizeItems: z.array(z.string().trim().min(1)).default([]),
 });
+
+export const MockExamResponseSchema = z.object({
+  questions: z.array(SituationalQuestionSchema).min(1).max(20),
+});
+

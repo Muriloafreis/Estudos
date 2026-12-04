@@ -9,52 +9,17 @@ import {
   User,
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  CALENDAR_SCOPES,
+  CLASSROOM_SCOPES,
+  DRIVE_SCOPES,
+  getScopesForFeatures,
+  MINIMAL_OAUTH_SCOPES,
+  type OAuthFeatureGroup,
+} from './oauthScopes';
 
-export const SCOPES = [
-  'https://www.googleapis.com/auth/drive.readonly',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/classroom.addons.student',
-  'https://www.googleapis.com/auth/classroom.addons.teacher',
-  'https://www.googleapis.com/auth/classroom.announcements',
-  'https://www.googleapis.com/auth/classroom.announcements.readonly',
-  'https://www.googleapis.com/auth/classroom.courses',
-  'https://www.googleapis.com/auth/classroom.courses.readonly',
-  'https://www.googleapis.com/auth/classroom.coursework.me',
-  'https://www.googleapis.com/auth/classroom.coursework.me.readonly',
-  'https://www.googleapis.com/auth/classroom.coursework.students',
-  'https://www.googleapis.com/auth/classroom.coursework.students.readonly',
-  'https://www.googleapis.com/auth/classroom.courseworkmaterials',
-  'https://www.googleapis.com/auth/classroom.courseworkmaterials.readonly',
-  'https://www.googleapis.com/auth/classroom.guardianlinks.me.readonly',
-  'https://www.googleapis.com/auth/classroom.guardianlinks.students',
-  'https://www.googleapis.com/auth/classroom.guardianlinks.students.readonly',
-  'https://www.googleapis.com/auth/classroom.profile.emails',
-  'https://www.googleapis.com/auth/classroom.profile.photos',
-  'https://www.googleapis.com/auth/classroom.push-notifications',
-  'https://www.googleapis.com/auth/classroom.rosters',
-  'https://www.googleapis.com/auth/classroom.rosters.readonly',
-  'https://www.googleapis.com/auth/classroom.student-submissions.me.readonly',
-  'https://www.googleapis.com/auth/classroom.student-submissions.students.readonly',
-  'https://www.googleapis.com/auth/classroom.topics',
-  'https://www.googleapis.com/auth/classroom.topics.readonly',
-  'https://www.googleapis.com/auth/calendar',
-  'https://www.googleapis.com/auth/calendar.acls',
-  'https://www.googleapis.com/auth/calendar.acls.readonly',
-  'https://www.googleapis.com/auth/calendar.app.created',
-  'https://www.googleapis.com/auth/calendar.calendarlist',
-  'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
-  'https://www.googleapis.com/auth/calendar.calendars',
-  'https://www.googleapis.com/auth/calendar.calendars.readonly',
-  'https://www.googleapis.com/auth/calendar.events',
-  'https://www.googleapis.com/auth/calendar.events.freebusy',
-  'https://www.googleapis.com/auth/calendar.events.owned',
-  'https://www.googleapis.com/auth/calendar.events.owned.readonly',
-  'https://www.googleapis.com/auth/calendar.events.public.readonly',
-  'https://www.googleapis.com/auth/calendar.events.readonly',
-  'https://www.googleapis.com/auth/calendar.freebusy',
-  'https://www.googleapis.com/auth/calendar.readonly',
-  'https://www.googleapis.com/auth/calendar.settings.readonly',
-];
+export { CALENDAR_SCOPES, CLASSROOM_SCOPES, DRIVE_SCOPES, getScopesForFeatures };
+export const SCOPES: readonly string[] = MINIMAL_OAUTH_SCOPES;
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -63,6 +28,20 @@ export const getCurrentGoogleUser = (): User | null => auth.currentUser;
 
 // Keep the authenticated Google user persisted across page reloads in browser storage.
 const persistenceReady = setPersistence(auth, browserLocalPersistence).catch(() => undefined);
+
+export const getFirebaseIdToken = async (forceRefresh = false): Promise<string | null> => {
+  await persistenceReady;
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady();
+  }
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+};
 
 let isSigningIn = false;
 // Keep the OAuth access token strictly in memory (never in localStorage/sessionStorage).
@@ -93,9 +72,13 @@ function createGoogleProvider(options?: {
   loginHint?: string | null;
   forceAccountSwitch?: boolean;
   forceConsent?: boolean;
+  featureGroups?: readonly OAuthFeatureGroup[];
 }) {
   const provider = new GoogleAuthProvider();
-  SCOPES.forEach((scope) => provider.addScope(scope));
+  const scopesToRequest = options?.featureGroups
+    ? getScopesForFeatures(options.featureGroups)
+    : SCOPES;
+  scopesToRequest.forEach((scope) => provider.addScope(scope));
 
   if (options?.forceAccountSwitch) {
     provider.setCustomParameters({ prompt: 'select_account consent' });
@@ -147,6 +130,7 @@ export const initAuth = (
 export const googleSignIn = async (options?: {
   forceAccountSwitch?: boolean;
   forceConsent?: boolean;
+  featureGroups?: readonly OAuthFeatureGroup[];
 }): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
@@ -157,6 +141,7 @@ export const googleSignIn = async (options?: {
       loginHint: options?.forceAccountSwitch ? null : currentEmail,
       forceAccountSwitch: options?.forceAccountSwitch,
       forceConsent: options?.forceConsent,
+      featureGroups: options?.featureGroups,
     });
 
     const result = await signInWithPopup(auth, provider);

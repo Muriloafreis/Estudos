@@ -19,6 +19,7 @@ import {
   StudyState,
   TaskPriority,
 } from '../types/study';
+import { apiFetch } from '../utils/apiClient';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { toSafeExternalUrl } from '../utils/urlSafety';
 
@@ -102,7 +103,7 @@ export function ReferencesView({
 
     const pollJob = async () => {
       try {
-        const res = await fetch(`/api/ai-jobs/${pendingJob.jobId}`);
+        const res = await apiFetch(`/api/ai-jobs/${pendingJob.jobId}`);
         if (!res.ok) {
           setPendingJob(null);
           return;
@@ -155,7 +156,7 @@ export function ReferencesView({
     const jobId = pendingJob.jobId;
     setPendingJob(null);
     try {
-      await fetch(`/api/ai-jobs/${jobId}`, { method: 'DELETE' });
+      await apiFetch(`/api/ai-jobs/${jobId}`, { method: 'DELETE' });
     } catch {
       // Ignore cleanup errors
     }
@@ -216,7 +217,7 @@ export function ReferencesView({
         };
       });
 
-      const res = await fetch('/api/research-materials', {
+      const res = await apiFetch('/api/research-materials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -7,6 +7,16 @@ import {
   TutorTargetConfig,
 } from '../types/study';
 import {
+  attachBackupChecksum,
+  BACKUP_FILE_NAME,
+  BACKUP_SNAPSHOT_PREFIX,
+  buildVersionedSnapshotFileName,
+  CloudBackupPayload,
+  MAX_DRIVE_BACKUP_SNAPSHOTS,
+  selectSnapshotsToPrune,
+  verifyBackupChecksum,
+} from './backupSyncEngine';
+import {
   DriveAuthError,
   DriveFile,
   findEstudosFolders,
@@ -15,33 +25,42 @@ import {
 import { CUSTOM_OFFICIAL_DOCS_KEY, readCustomOfficialDocs } from './officialDocsStorage';
 import {
   CURRENT_STUDY_SCHEMA_VERSION,
+  LOCAL_BACKUP_SNAPSHOTS_KEY,
   migrateStudyState,
+  PRE_MIGRATION_SNAPSHOT_KEY,
+  PRE_V2_MIGRATION_SNAPSHOT_KEY,
   safeWriteLocalStorage,
 } from './storageMigration';
 import { toSafeExternalUrl } from './urlSafety';
 
-export const BACKUP_FILE_NAME = 'caderno-estudos-backup.json';
+export { BACKUP_FILE_NAME, BACKUP_SNAPSHOT_PREFIX, MAX_DRIVE_BACKUP_SNAPSHOTS };
+export type { CloudBackupPayload };
+
 export const BACKUP_FOLDER_STORAGE_KEY = 'caderno_drive_backup_folder_v1';
 export const LOCAL_UPDATED_AT_STORAGE_KEY = 'caderno_study_updated_at_v1';
+export const LAST_SYNCED_CHECKSUM_KEY = 'caderno_last_synced_checksum_v1';
+export const LAST_SNAPSHOT_AT_KEY = 'caderno_last_drive_snapshot_at_v1';
 export const INACTIVITY_CONFIG_BACKUP_KEY = 'caderno_inactivity_alert_config_v1';
 
 const DRIVE_CATALOG_KEY = 'caderno_drive_catalog_v1';
 const EXPLANATIONS_CACHE_KEY = 'caderno_tutor_explanations_v3';
 const REVIEWS_CACHE_KEY = 'caderno_tutor_reviews_v3';
 
+const MAX_LOCAL_SAFETY_SNAPSHOTS = 3;
+
 export interface SavedBackupFolder {
   id: string;
   name: string;
 }
 
-export interface CloudBackupPayload extends StudyState {
-  backupVersion: 1;
-  updatedAt: string;
-  tutorTarget?: TutorTargetConfig;
-  tutorExplanations?: Record<string, DetailedExplanationResult[]>;
-  tutorReviews?: Record<string, DetailedRevisionResult>;
-  customOfficialDocs?: CustomOfficialDocEntry[];
-  inactivityConfig?: InactivityAlertConfig;
+export interface LocalBackupSnapshotEntry {
+  id: string;
+  createdAt: string;
+  reason: 'pre_restore' | 'pre_merge' | 'pre_import' | 'manual' | 'pre_migration_v1' | 'pre_migration_v2';
+  label: string;
+  recordCount: number;
+  checksum?: string;
+  payload: CloudBackupPayload;
 }
 
 function readInactivityConfigFromStorage(): InactivityAlertConfig | undefined {
@@ -133,6 +152,38 @@ export function writeLocalUpdatedAtMs(ms: number) {
   }
 }
 
+export function readLastSyncedChecksum(): string | null {
+  try {
+    const raw = localStorage.getItem(LAST_SYNCED_CHECKSUM_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLastSyncedChecksum(checksum: string | undefined) {
+  if (checksum && checksum.trim()) {
+    safeWriteLocalStorage(LAST_SYNCED_CHECKSUM_KEY, checksum.trim());
+  }
+}
+
+export function readLastSnapshotAtMs(): number {
+  try {
+    const raw = localStorage.getItem(LAST_SNAPSHOT_AT_KEY);
+    if (!raw) return 0;
+    const ms = Number(raw);
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function writeLastSnapshotAtMs(ms: number) {
+  if (ms > 0) {
+    safeWriteLocalStorage(LAST_SNAPSHOT_AT_KEY, String(ms));
+  }
+}
+
 export function countStudyRecords(state: Partial<StudyState> | null | undefined): number {
   if (!state) return 0;
   return (
@@ -156,7 +207,6 @@ export function hasLessonsOrNotes(state: Partial<StudyState> | null | undefined)
 }
 
 export function isLocalStateEmptyForRestore(state: StudyState): boolean {
-  // Specifically protect against empty state (0 lessons & 0 notes and no cards/tasks/sessions)
   return (
     !hasLessonsOrNotes(state) &&
     (state.cards?.length ?? 0) === 0 &&
@@ -206,16 +256,162 @@ export function buildCloudBackupPayload(
   const inactivityConfig =
     inactivityConfigOverride ?? state.inactivityConfig ?? readInactivityConfigFromStorage();
 
-  return {
+  return attachBackupChecksum({
     ...state,
     schemaVersion: state.schemaVersion ?? CURRENT_STUDY_SCHEMA_VERSION,
     customOfficialDocs,
     inactivityConfig,
     backupVersion: 1,
+    syncFormatVersion: 2,
     updatedAt: updatedAtIso,
     tutorTarget,
     tutorExplanations,
     tutorReviews,
+  });
+}
+
+export function saveLocalBackupSnapshot(
+  payload: CloudBackupPayload,
+  reason: LocalBackupSnapshotEntry['reason'],
+  label: string
+): void {
+  try {
+    if (isLocalStateEmptyForRestore(payload) && countStudyRecords(payload) === 0) {
+      return;
+    }
+    const existingRaw = localStorage.getItem(LOCAL_BACKUP_SNAPSHOTS_KEY);
+    const existing = existingRaw ? (JSON.parse(existingRaw) as LocalBackupSnapshotEntry[]) : [];
+    const safeExisting = Array.isArray(existing) ? existing : [];
+
+    // Avoid consecutive duplicate snapshots with identical checksum
+    if (payload.checksum && safeExisting[0]?.checksum === payload.checksum) {
+      return;
+    }
+
+    const entry: LocalBackupSnapshotEntry = {
+      id: `local-snap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+      reason,
+      label,
+      recordCount: countStudyRecords(payload),
+      checksum: payload.checksum,
+      payload,
+    };
+
+    const next = [entry, ...safeExisting].slice(0, MAX_LOCAL_SAFETY_SNAPSHOTS);
+    safeWriteLocalStorage(LOCAL_BACKUP_SNAPSHOTS_KEY, JSON.stringify(next));
+  } catch {
+    // Best-effort safety snapshot; never block user workflow
+  }
+}
+
+export function listLocalBackupSnapshots(): LocalBackupSnapshotEntry[] {
+  const results: LocalBackupSnapshotEntry[] = [];
+  try {
+    const raw = localStorage.getItem(LOCAL_BACKUP_SNAPSHOTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && item.payload) {
+            results.push(item as LocalBackupSnapshotEntry);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore parse errors
+  }
+
+  // Include pre-migration safety snapshots if available
+  const preMigrationSources: Array<{
+    key: string;
+    reason: LocalBackupSnapshotEntry['reason'];
+    label: string;
+  }> = [
+    {
+      key: PRE_V2_MIGRATION_SNAPSHOT_KEY,
+      reason: 'pre_migration_v2',
+      label: 'Snapshot pré-migração (v1 → v2)',
+    },
+    {
+      key: PRE_MIGRATION_SNAPSHOT_KEY,
+      reason: 'pre_migration_v1',
+      label: 'Snapshot pré-migração original',
+    },
+  ];
+
+  for (const src of preMigrationSources) {
+    try {
+      const snapRaw = localStorage.getItem(src.key);
+      if (!snapRaw) continue;
+      const parsed = JSON.parse(snapRaw) as Partial<CloudBackupPayload>;
+      if (!parsed || !Array.isArray(parsed.subjects) || !parsed.settings) continue;
+      const migrated = migrateStudyState(parsed).state;
+      const payload: CloudBackupPayload = {
+        ...parsed,
+        ...migrated,
+        backupVersion: 1,
+        updatedAt: parsed.updatedAt || new Date().toISOString(),
+      };
+      results.push({
+        id: src.key,
+        createdAt: payload.updatedAt,
+        reason: src.reason,
+        label: src.label,
+        recordCount: countStudyRecords(payload),
+        checksum: payload.checksum,
+        payload,
+      });
+    } catch {
+      // Ignore corrupt pre-migration snapshot
+    }
+  }
+
+  return results;
+}
+
+export function parseAndValidateManualBackupJson(rawText: string): {
+  payload: CloudBackupPayload;
+  checksumStatus: 'valid' | 'missing_legacy';
+} {
+  let parsed: Partial<CloudBackupPayload>;
+  try {
+    parsed = JSON.parse(rawText) as Partial<CloudBackupPayload>;
+  } catch {
+    throw new Error('Não foi possível ler o arquivo JSON selecionado.');
+  }
+
+  if (
+    !parsed ||
+    !Array.isArray(parsed.subjects) ||
+    !Array.isArray(parsed.cards) ||
+    !parsed.settings
+  ) {
+    throw new Error('Arquivo inválido. Selecione um backup exportado pelo Caderno.');
+  }
+
+  const verification = verifyBackupChecksum(parsed);
+  if (!verification.valid) {
+    throw new Error(
+      'Arquivo corrompido ou alterado: a verificação de integridade (checksum SHA-256) falhou.'
+    );
+  }
+
+  const migrated = migrateStudyState(parsed).state;
+  return {
+    payload: {
+      ...parsed,
+      ...migrated,
+      backupVersion: 1,
+      updatedAt:
+        typeof parsed.updatedAt === 'string' && parsed.updatedAt
+          ? parsed.updatedAt
+          : new Date().toISOString(),
+      checksum: parsed.checksum,
+      checksumAlgorithm: parsed.checksumAlgorithm,
+    },
+    checksumStatus: verification.status,
   };
 }
 
@@ -343,26 +539,39 @@ export async function downloadDriveBackup(
     !Array.isArray(parsed.cards) ||
     !parsed.settings
   ) {
-    throw new Error('O arquivo caderno-estudos-backup.json encontrado no Drive possui formato inválido.');
+    throw new Error('O arquivo de backup encontrado no Drive possui formato inválido.');
   }
+
+  const verification = verifyBackupChecksum(parsed);
+  if (!verification.valid) {
+    throw new Error(
+      'Falha de integridade: o backup baixado do Google Drive falhou na verificação de checksum SHA-256.'
+    );
+  }
+
   const migrated = migrateStudyState(parsed).state;
   return {
     ...parsed,
     ...migrated,
     backupVersion: 1,
     updatedAt: parsed.updatedAt || new Date().toISOString(),
+    checksum: parsed.checksum,
+    checksumAlgorithm: parsed.checksumAlgorithm,
   };
 }
 
 export async function uploadDriveBackupMultipart(
   accessToken: string,
   payload: CloudBackupPayload,
-  options: { fileId?: string | null; folderId?: string | null }
+  options: { fileId?: string | null; folderId?: string | null; fileNameOverride?: string }
 ): Promise<DriveFile> {
+  const payloadWithChecksum = payload.checksum ? payload : attachBackupChecksum(payload);
+  const targetName = options.fileNameOverride || BACKUP_FILE_NAME;
+
   const doUpload = async (targetFileId?: string | null): Promise<Response> => {
     const boundary = `caderno_sync_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const metadata: Record<string, unknown> = {
-      name: BACKUP_FILE_NAME,
+      name: targetName,
       mimeType: 'application/json',
     };
     if (!targetFileId && options.folderId && options.folderId !== 'root') {
@@ -375,12 +584,12 @@ export async function uploadDriveBackupMultipart(
       `${JSON.stringify(metadata)}\r\n` +
       `--${boundary}\r\n` +
       `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
-      `${JSON.stringify(payload, null, 2)}\r\n` +
+      `${JSON.stringify(payloadWithChecksum, null, 2)}\r\n` +
       `--${boundary}--`;
 
     const endpoint = targetFileId
-      ? `https://www.googleapis.com/upload/drive/v3/files/${targetFileId}?uploadType=multipart&fields=id,name,modifiedTime,parents&supportsAllDrives=true`
-      : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,parents&supportsAllDrives=true`;
+      ? `https://www.googleapis.com/upload/drive/v3/files/${targetFileId}?uploadType=multipart&fields=id,name,modifiedTime,size,parents&supportsAllDrives=true`
+      : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,size,parents&supportsAllDrives=true`;
 
     return fetch(endpoint, {
       method: targetFileId ? 'PATCH' : 'POST',
@@ -415,4 +624,69 @@ export async function uploadDriveBackupMultipart(
   }
 
   return (await res.json()) as DriveFile;
+}
+
+export async function listDriveBackupSnapshots(
+  accessToken: string,
+  preferredFolderId?: string | null
+): Promise<DriveFile[]> {
+  const fields = encodeURIComponent('files(id, name, mimeType, modifiedTime, size, parents)');
+  const parentFilter =
+    preferredFolderId && preferredFolderId !== 'root'
+      ? ` and '${preferredFolderId}' in parents`
+      : '';
+  const q = encodeURIComponent(
+    `name contains '${BACKUP_SNAPSHOT_PREFIX}'${parentFilter} and trashed = false`
+  );
+  const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&pageSize=25&orderBy=modifiedTime desc&includeItemsFromAllDrives=true&supportsAllDrives=true`;
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 401 || res.status === 403) {
+    throw new DriveAuthError();
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Erro ao listar versões anteriores no Drive (${res.status}): ${errText}`);
+  }
+  const data = (await res.json()) as { files?: DriveFile[] };
+  return selectSnapshotsToPrune(data.files ?? [], 25).kept;
+}
+
+async function deleteDriveFileQuietly(accessToken: string, fileId: string): Promise<void> {
+  try {
+    await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+  } catch {
+    // Ignore cleanup errors for old snapshots
+  }
+}
+
+export async function createDriveVersionedSnapshot(
+  accessToken: string,
+  payload: CloudBackupPayload,
+  folderId?: string | null,
+  keepCount = MAX_DRIVE_BACKUP_SNAPSHOTS
+): Promise<DriveFile | null> {
+  const snapshotName = buildVersionedSnapshotFileName(new Date());
+  const created = await uploadDriveBackupMultipart(accessToken, payload, {
+    folderId,
+    fileNameOverride: snapshotName,
+  });
+  writeLastSnapshotAtMs(Date.now());
+
+  try {
+    const allSnapshots = await listDriveBackupSnapshots(accessToken, folderId);
+    const { toDelete } = selectSnapshotsToPrune(allSnapshots, keepCount);
+    for (const oldFile of toDelete) {
+      await deleteDriveFileQuietly(accessToken, oldFile.id);
+    }
+  } catch {
+    // Never fail backup if listing/pruning old snapshots encounters transient error
+  }
+
+  return created;
 }
