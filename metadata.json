@@ -1,0 +1,6 @@
+{
+  "name": "Caderno — Workspace de Estudos",
+  "description": "Aplicativo completo para estudos com flashcards de revisão espaçada, timer Pomodoro, anotações estruturadas e planejamento de metas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
