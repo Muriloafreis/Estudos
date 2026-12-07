@@ -17,6 +17,7 @@ import type {
   TutorTargetConfig,
   WeakPointRecord,
 } from '../types/study';
+import type { DriveQuestionReference } from './driveQuestionRef';
 import {
   CURRENT_STUDY_SCHEMA_VERSION,
   migrateStudyState,
@@ -38,6 +39,7 @@ export interface CloudBackupPayload extends StudyState {
   tutorReviews?: Record<string, DetailedRevisionResult>;
   customOfficialDocs?: CustomOfficialDocEntry[];
   inactivityConfig?: InactivityAlertConfig;
+  driveQuestionRefs?: DriveQuestionReference[];
 }
 
 export type ChecksumVerificationResult =
@@ -403,6 +405,24 @@ function mergeTutorReviewsLww(
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
+function mergeDriveQuestionRefsLww(
+  localRefs: DriveQuestionReference[] | undefined,
+  remoteRefs: DriveQuestionReference[] | undefined
+): DriveQuestionReference[] | undefined {
+  if (!localRefs?.length && !remoteRefs?.length) return undefined;
+  const byExam = new Map<string, DriveQuestionReference>();
+  for (const item of [...(localRefs ?? []), ...(remoteRefs ?? [])]) {
+    if (!item?.examCode || !item?.fileId) continue;
+    const key = item.examCode.trim().toUpperCase();
+    const prev = byExam.get(key);
+    if (!prev || parseIsoMs(item.syncedAt) > parseIsoMs(prev.syncedAt)) {
+      byExam.set(key, item);
+    }
+  }
+  const merged = Array.from(byExam.values());
+  return merged.length > 0 ? merged : undefined;
+}
+
 export function mergeCloudBackupsLww(
   localRaw: CloudBackupPayload,
   remoteRaw: CloudBackupPayload,
@@ -562,6 +582,10 @@ export function mergeCloudBackupsLww(
       remoteRaw.tutorExplanations
     ),
     tutorReviews: mergeTutorReviewsLww(localRaw.tutorReviews, remoteRaw.tutorReviews),
+    driveQuestionRefs: mergeDriveQuestionRefsLww(
+      localRaw.driveQuestionRefs,
+      remoteRaw.driveQuestionRefs
+    ),
   });
 
   return { merged: mergedPayload, stats };

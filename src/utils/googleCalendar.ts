@@ -2,14 +2,17 @@ import { safeReadJsonResponse } from './safeJsonFetch';
 
 export class CalendarAuthError extends Error {
   needsConsent: boolean;
+  isTokenExpired: boolean;
 
   constructor(
     message = 'Sessão expirada ou sem permissão do Google Calendar.',
-    needsConsent = false
+    needsConsent = false,
+    isTokenExpired = false
   ) {
     super(message);
     this.name = 'CalendarAuthError';
     this.needsConsent = needsConsent;
+    this.isTokenExpired = isTokenExpired;
   }
 }
 
@@ -85,7 +88,7 @@ async function calendarFetch<T>(
   });
 
   if (res.status === 401) {
-    throw new CalendarAuthError('Token do Google expirado. Entre novamente.', false);
+    throw new CalendarAuthError('Token do Google expirado. Entre novamente.', false, true);
   }
 
   if (res.status === 403) {
@@ -98,7 +101,8 @@ async function calendarFetch<T>(
       needsConsent
         ? 'Sua conta Google precisa conceder permissão para o Google Calendar.'
         : 'Acesso negado ao Google Calendar.',
-      needsConsent
+      needsConsent,
+      false
     );
   }
 

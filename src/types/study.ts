@@ -352,12 +352,22 @@ export type ChalkboardEntryDraft = Omit<
 };
 
 export interface InactivityAlertConfig {
-  enabled: boolean;
+  enabled: boolean; // Auto-agendamento preventivo no Google Calendar
+  inactivityAlertsEnabled?: boolean; // Alerta de inatividade 24h no app (padrão true; desativável)
+  emailOptIn?: boolean; // Opt-in explícito obrigatório para incluir envio/lembrete por e-mail
   nightShift12x36Enabled: boolean;
-  shiftAnchorDate: string; // YYYY-MM-DD of a shift starting at 19:00
-  shiftStartHour: number; // 19
-  shiftEndHour: number; // 7
-  thresholdHours: number; // 24 (> 1 dia)
+  shiftAnchorDate: string; // YYYY-MM-DD de um dia em que inicia plantão
+  shiftStartHour: number; // padrão 19
+  shiftEndHour: number; // padrão 7
+  restStartHour?: number; // padrão 7 (início do descanso pós-plantão)
+  restEndHour?: number; // padrão 14 (fim do descanso pós-plantão)
+  energyStudyStartHour?: number; // padrão 8 (início da janela acordada)
+  energyStudyEndHour?: number; // padrão 22 (fim da janela acordada)
+  restDaysOfWeek?: number[]; // 0=Dom .. 6=Sáb configurados como descanso
+  manualRestDates?: string[]; // YYYY-MM-DD marcados manualmente como descanso
+  streakFreezeDates?: string[]; // YYYY-MM-DD protegidos por "congelar streak"
+  streakFreezesAvailable?: number; // quantidade de escudos disponíveis (padrão 2)
+  thresholdHours: number; // padrão 24 (> 1 dia)
   recipientEmail?: string;
   lastAlertSentAt?: string;
   lastAlertForActivityAt?: string;

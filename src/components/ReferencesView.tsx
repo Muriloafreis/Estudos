@@ -20,8 +20,13 @@ import {
   TaskPriority,
 } from '../types/study';
 import { apiFetch } from '../utils/apiClient';
+import {
+  type ParsedApiQuotaInfo,
+  parseApiRateLimitOrFallback,
+} from '../utils/apiErrorHandling';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { toSafeExternalUrl } from '../utils/urlSafety';
+import { ApiQuotaNotice } from './ApiQuotaNotice';
 
 interface ReferencesViewProps {
   state: StudyState;
@@ -63,6 +68,7 @@ export function ReferencesView({
   const [customFocus, setCustomFocus] = useState('');
   const [loadingTarget, setLoadingTarget] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorQuotaInfo, setErrorQuotaInfo] = useState<ParsedApiQuotaInfo | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [pendingJob, setPendingJob] = useState<{
     jobId: string;
@@ -230,13 +236,21 @@ export function ReferencesView({
         res,
         'Não foi possível ler as referências retornadas pelo servidor.'
       );
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data,
+        defaultError: 'Não foi possível pesquisar referências atualizadas.',
+        defaultFallbackLabel: 'Catálogo de documentação oficial local + fontes da Web (OpenAlex/Wikipedia).',
+      });
       if (!res.ok) {
-        if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-          setCooldownSeconds(data.retryAfterSeconds);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
         }
-        throw new Error(data?.error || 'Não foi possível pesquisar referências atualizadas.');
+        setErrorQuotaInfo(parsedQuota);
+        throw new Error(parsedQuota.message || 'Não foi possível pesquisar referências atualizadas.');
       }
       setCooldownSeconds(0);
+      setErrorQuotaInfo(parsedQuota.usedFallback ? parsedQuota : null);
 
       const targetIds = targetSubjects.map((s) => s.id);
       const targetNames = targetSubjects.map((s) => s.name);
@@ -434,28 +448,31 @@ export function ReferencesView({
       </section>
 
       {error && (
-        <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <p className="text-sm text-red-700 dark:text-red-300 leading-relaxed">{error}</p>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => handleRunSearch()}
-              disabled={loading || cooldownSeconds > 0}
-              className="px-3.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap font-mono tabular-nums"
-            >
-              {cooldownSeconds > 0 ? `Aguarde ${cooldownSeconds}s` : 'Tentar novamente'}
-            </button>
-            {error.includes('429') && selectedSubjectFilter === 'ALL' && state.subjects.length > 1 && (
-              <button
-                type="button"
-                onClick={() => handleRunSearch(state.subjects[0].id)}
-                disabled={loading || cooldownSeconds > 0}
-                className="px-3.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-              >
-                Buscar só {state.subjects[0].name}
-              </button>
+        <div className="space-y-2">
+          <ApiQuotaNotice
+            message={errorQuotaInfo?.message ?? error}
+            isRateLimited={errorQuotaInfo?.isRateLimited}
+            retryAfterSeconds={cooldownSeconds}
+            usedFallback={errorQuotaInfo?.usedFallback}
+            fallbackLabel={errorQuotaInfo?.fallbackLabel}
+            onRetry={() => handleRunSearch()}
+            retryLabel="Tentar novamente"
+            retryDisabled={loading}
+          />
+          {(errorQuotaInfo?.isRateLimited || error.includes('429')) &&
+            selectedSubjectFilter === 'ALL' &&
+            state.subjects.length > 1 && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => handleRunSearch(state.subjects[0].id)}
+                  disabled={loading || cooldownSeconds > 0}
+                  className="px-3.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  Buscar só {state.subjects[0].name}
+                </button>
+              </div>
             )}
-          </div>
         </div>
       )}
 

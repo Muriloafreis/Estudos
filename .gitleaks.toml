@@ -1,0 +1,15 @@
+title = "Gitleaks config for Caderno — Workspace de Estudos"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow placeholder env template and public Firebase Web SDK client config"
+paths = [
+  '''^\.env\.example$''',
+  '''^firebase-applet-config\.json$''',
+]
+regexes = [
+  '''MY_GEMINI_API_KEY''',
+  '''MY_APP_URL''',
+]

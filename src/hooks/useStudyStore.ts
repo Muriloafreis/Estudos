@@ -24,6 +24,7 @@ import {
   TutorSuggestedFlashcard,
   WeakPointRecord,
 } from '../types/study';
+import { mergeGeneratedSubjectsIntoState } from '../utils/driveMaterialsAutoSync';
 import { readCustomOfficialDocs } from '../utils/officialDocsStorage';
 import { buildPostErrorRemediationBundle } from '../utils/postErrorRemediation';
 import { calculateNextReview } from '../utils/sm2';
@@ -469,127 +470,7 @@ export function useStudyStore() {
     plans: GeneratedSubjectPlan[],
     mode: 'replace' | 'merge'
   ) => {
-    const nowIso = new Date().toISOString();
-    const d = new Date();
-    const todayYmd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-
-    const newSubjects: Subject[] = [];
-    const newDecks: Deck[] = [];
-    const newCards: Flashcard[] = [];
-    const newNotes: StudyNote[] = [];
-    const newTasks: StudyTask[] = [];
-
-    for (const plan of plans) {
-      const cleanName = plan.name.trim();
-      if (!cleanName) continue;
-
-      const existingSubject =
-        mode === 'merge'
-          ? state.subjects.find((s) => s.name.toLowerCase() === cleanName.toLowerCase())
-          : undefined;
-
-      const subjectId = existingSubject ? existingSubject.id : makeId('subj');
-
-      if (!existingSubject) {
-        newSubjects.push({
-          id: subjectId,
-          name: cleanName,
-          color: /^#[0-9A-Fa-f]{6}$/.test(plan.color) ? plan.color : '#1D4ED8',
-          updatedAt: nowIso,
-        });
-      }
-
-      if (plan.note && (plan.note.title || plan.note.content)) {
-        newNotes.push({
-          id: makeId('note'),
-          subjectId,
-          title: plan.note.title || `Resumo de ${cleanName}`,
-          cues: plan.note.cues || '',
-          content: plan.note.content || '',
-          summary: plan.note.summary || '',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        });
-      }
-
-      if (Array.isArray(plan.flashcards) && plan.flashcards.length > 0) {
-        const deckId = makeId('deck');
-        newDecks.push({
-          id: deckId,
-          subjectId,
-          title: `${cleanName} · Revisão Drive`,
-          description:
-            plan.sourceFiles.length > 0
-              ? `Baseado em: ${plan.sourceFiles.slice(0, 3).join(', ')}`
-              : 'Gerado a partir dos materiais do Google Drive.',
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        });
-
-        for (const fc of plan.flashcards) {
-          if (!fc.front || !fc.back) continue;
-          newCards.push({
-            id: makeId('card'),
-            deckId,
-            front: fc.front.trim(),
-            back: fc.back.trim(),
-            hint: fc.hint?.trim() || undefined,
-            intervalDays: 0,
-            easeFactor: 2.5,
-            repetitions: 0,
-            nextReviewAt: nowIso,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          });
-        }
-      }
-
-      if (Array.isArray(plan.tasks)) {
-        for (const t of plan.tasks) {
-          if (!t.title) continue;
-          const validPriority: TaskPriority =
-            t.priority === 'high' || t.priority === 'low' ? t.priority : 'medium';
-          newTasks.push({
-            id: makeId('task'),
-            subjectId,
-            title: t.title.trim(),
-            dueDate: todayYmd,
-            priority: validPriority,
-            estimatedMinutes: Math.max(10, Number(t.estimatedMinutes) || 30),
-            completed: false,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          });
-        }
-      }
-    }
-
-    setState((prev) => {
-      if (mode === 'replace') {
-        return {
-          ...prev,
-          subjects: newSubjects.length > 0 ? newSubjects : prev.subjects,
-          decks: newDecks,
-          cards: newCards,
-          notes: newNotes,
-          tasks: newTasks,
-          sessions: [],
-          weakPoints: [],
-          topicMastery: [],
-          tutorMessages: [],
-          chalkboardEntries: [],
-          mockExamAttempts: [],
-        };
-      }
-      return {
-        ...prev,
-        subjects: [...prev.subjects, ...newSubjects],
-        decks: [...newDecks, ...prev.decks],
-        cards: [...newCards, ...prev.cards],
-        notes: [...newNotes, ...prev.notes],
-        tasks: [...newTasks, ...prev.tasks],
-      };
-    });
+    setState((prev) => mergeGeneratedSubjectsIntoState(prev, plans, mode).nextState);
   };
 
   const upsertWeakPoints = (

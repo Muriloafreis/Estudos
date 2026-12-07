@@ -17,12 +17,17 @@ import {
   verifyBackupChecksum,
 } from './backupSyncEngine';
 import {
+  assertValidDriveId,
   DriveAuthError,
   DriveFile,
   findEstudosFolders,
+  isDriveRateLimitResponse,
+  isDriveScopeOrTokenAuthError,
+  isValidDriveId,
   listAllFolders,
 } from './googleDrive';
 import { CUSTOM_OFFICIAL_DOCS_KEY, readCustomOfficialDocs } from './officialDocsStorage';
+import { DRIVE_QUESTION_REFS_KEY, readDriveQuestionRefs, saveDriveQuestionRefs } from './driveQuestionRefStorage';
 import {
   CURRENT_STUDY_SCHEMA_VERSION,
   LOCAL_BACKUP_SNAPSHOTS_KEY,
@@ -31,6 +36,7 @@ import {
   PRE_V2_MIGRATION_SNAPSHOT_KEY,
   safeWriteLocalStorage,
 } from './storageMigration';
+import { normalizeInactivityConfig } from './gamification';
 import { toSafeExternalUrl } from './urlSafety';
 
 export { BACKUP_FILE_NAME, BACKUP_SNAPSHOT_PREFIX, MAX_DRIVE_BACKUP_SNAPSHOTS };
@@ -69,35 +75,12 @@ function readInactivityConfigFromStorage(): InactivityAlertConfig | undefined {
     if (!raw) return undefined;
     const parsed = JSON.parse(raw) as Partial<InactivityAlertConfig>;
     if (!parsed || typeof parsed !== 'object') return undefined;
-    return {
-      enabled: Boolean(parsed.enabled),
-      nightShift12x36Enabled: parsed.nightShift12x36Enabled !== false,
-      shiftAnchorDate:
-        typeof parsed.shiftAnchorDate === 'string' && parsed.shiftAnchorDate
-          ? parsed.shiftAnchorDate
-          : new Date().toISOString().slice(0, 10),
-      shiftStartHour:
-        typeof parsed.shiftStartHour === 'number' && Number.isFinite(parsed.shiftStartHour)
-          ? parsed.shiftStartHour
-          : 19,
-      shiftEndHour:
-        typeof parsed.shiftEndHour === 'number' && Number.isFinite(parsed.shiftEndHour)
-          ? parsed.shiftEndHour
-          : 7,
-      thresholdHours:
-        typeof parsed.thresholdHours === 'number' && Number.isFinite(parsed.thresholdHours)
-          ? parsed.thresholdHours
-          : 24,
-      recipientEmail: typeof parsed.recipientEmail === 'string' ? parsed.recipientEmail : '',
-      lastAlertSentAt: typeof parsed.lastAlertSentAt === 'string' ? parsed.lastAlertSentAt : undefined,
-      lastAlertForActivityAt:
-        typeof parsed.lastAlertForActivityAt === 'string'
-          ? parsed.lastAlertForActivityAt
-          : undefined,
+    return normalizeInactivityConfig({
+      ...parsed,
       lastCalendarEventLink: parsed.lastCalendarEventLink
         ? toSafeExternalUrl(parsed.lastCalendarEventLink) ?? undefined
         : undefined,
-    };
+    });
   } catch {
     return undefined;
   }
@@ -256,6 +239,8 @@ export function buildCloudBackupPayload(
   const inactivityConfig =
     inactivityConfigOverride ?? state.inactivityConfig ?? readInactivityConfigFromStorage();
 
+  const driveQuestionRefs = readDriveQuestionRefs();
+
   return attachBackupChecksum({
     ...state,
     schemaVersion: state.schemaVersion ?? CURRENT_STUDY_SCHEMA_VERSION,
@@ -267,6 +252,7 @@ export function buildCloudBackupPayload(
     tutorTarget,
     tutorExplanations,
     tutorReviews,
+    driveQuestionRefs: driveQuestionRefs.length > 0 ? driveQuestionRefs : undefined,
   });
 }
 
@@ -431,18 +417,19 @@ export function applyTutorCachesFromBackup(payload: CloudBackupPayload) {
     window.dispatchEvent(new CustomEvent('caderno-official-docs-restored'));
   }
   if (payload.inactivityConfig && typeof payload.inactivityConfig === 'object') {
-    const safeCfg: InactivityAlertConfig = {
+    const safeCfg: InactivityAlertConfig = normalizeInactivityConfig({
       ...payload.inactivityConfig,
-      shiftStartHour: 19,
-      shiftEndHour: 7,
       lastCalendarEventLink: payload.inactivityConfig.lastCalendarEventLink
         ? toSafeExternalUrl(payload.inactivityConfig.lastCalendarEventLink) ?? undefined
         : undefined,
-    };
+    });
     safeWriteLocalStorage(INACTIVITY_CONFIG_BACKUP_KEY, JSON.stringify(safeCfg));
     window.dispatchEvent(
       new CustomEvent('caderno-inactivity-config-restored', { detail: safeCfg })
     );
+  }
+  if (Array.isArray(payload.driveQuestionRefs)) {
+    saveDriveQuestionRefs(payload.driveQuestionRefs);
   }
   window.dispatchEvent(new CustomEvent('caderno-tutor-cache-restored'));
 }
@@ -482,7 +469,7 @@ export async function findDriveBackupFile(
 ): Promise<DriveFile | null> {
   const fields = encodeURIComponent('files(id, name, mimeType, modifiedTime, size, parents)');
 
-  if (preferredFolderId && preferredFolderId !== 'root') {
+  if (preferredFolderId && preferredFolderId !== 'root' && isValidDriveId(preferredFolderId)) {
     const qFolder = encodeURIComponent(
       `name = '${BACKUP_FILE_NAME}' and '${preferredFolderId}' in parents and trashed = false`
     );
@@ -491,7 +478,10 @@ export async function findDriveBackupFile(
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     if (folderRes.status === 401 || folderRes.status === 403) {
-      throw new DriveAuthError();
+      const errText = await folderRes.text().catch(() => '');
+      if (isDriveScopeOrTokenAuthError(folderRes.status, errText)) {
+        throw new DriveAuthError();
+      }
     }
     if (folderRes.ok) {
       const folderData = (await folderRes.json()) as { files?: DriveFile[] };
@@ -506,11 +496,14 @@ export async function findDriveBackupFile(
   const globalRes = await fetch(globalUrl, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (globalRes.status === 401 || globalRes.status === 403) {
-    throw new DriveAuthError();
-  }
   if (!globalRes.ok) {
     const errText = await globalRes.text().catch(() => '');
+    if (isDriveScopeOrTokenAuthError(globalRes.status, errText)) {
+      throw new DriveAuthError();
+    }
+    if (isDriveRateLimitResponse(globalRes.status, errText)) {
+      throw new Error('Limite temporário de requisições ao localizar backup no Drive.');
+    }
     throw new Error(`Erro ao localizar backup no Drive (${globalRes.status}): ${errText}`);
   }
   const globalData = (await globalRes.json()) as { files?: DriveFile[] };
@@ -521,15 +514,16 @@ export async function downloadDriveBackup(
   accessToken: string,
   fileId: string
 ): Promise<CloudBackupPayload> {
-  const url = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&supportsAllDrives=true`;
+  const safeFileId = encodeURIComponent(assertValidDriveId(fileId, 'ID do backup no Drive'));
+  const url = `https://www.googleapis.com/drive/v3/files/${safeFileId}?alt=media&supportsAllDrives=true`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (res.status === 401 || res.status === 403) {
-    throw new DriveAuthError();
-  }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isDriveScopeOrTokenAuthError(res.status, errText)) {
+      throw new DriveAuthError();
+    }
     throw new Error(`Erro ao baixar backup do Drive (${res.status}): ${errText}`);
   }
   const parsed = (await res.json()) as CloudBackupPayload;
@@ -568,14 +562,26 @@ export async function uploadDriveBackupMultipart(
   const payloadWithChecksum = payload.checksum ? payload : attachBackupChecksum(payload);
   const targetName = options.fileNameOverride || BACKUP_FILE_NAME;
 
-  const doUpload = async (targetFileId?: string | null): Promise<Response> => {
+  const doUpload = async (
+    targetFileId?: string | null,
+    targetFolderId: string | null | undefined = options.folderId
+  ): Promise<Response> => {
+    const validTargetFileId =
+      targetFileId && isValidDriveId(targetFileId) && targetFileId !== 'root'
+        ? targetFileId
+        : null;
+    const validTargetFolderId =
+      targetFolderId && targetFolderId !== 'root' && isValidDriveId(targetFolderId)
+        ? targetFolderId
+        : null;
+
     const boundary = `caderno_sync_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const metadata: Record<string, unknown> = {
       name: targetName,
       mimeType: 'application/json',
     };
-    if (!targetFileId && options.folderId && options.folderId !== 'root') {
-      metadata.parents = [options.folderId];
+    if (!validTargetFileId && validTargetFolderId) {
+      metadata.parents = [validTargetFolderId];
     }
 
     const multipartBody =
@@ -587,12 +593,12 @@ export async function uploadDriveBackupMultipart(
       `${JSON.stringify(payloadWithChecksum, null, 2)}\r\n` +
       `--${boundary}--`;
 
-    const endpoint = targetFileId
-      ? `https://www.googleapis.com/upload/drive/v3/files/${targetFileId}?uploadType=multipart&fields=id,name,modifiedTime,size,parents&supportsAllDrives=true`
+    const endpoint = validTargetFileId
+      ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(validTargetFileId)}?uploadType=multipart&fields=id,name,modifiedTime,size,parents&supportsAllDrives=true`
       : `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,modifiedTime,size,parents&supportsAllDrives=true`;
 
     return fetch(endpoint, {
-      method: targetFileId ? 'PATCH' : 'POST',
+      method: validTargetFileId ? 'PATCH' : 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -601,25 +607,40 @@ export async function uploadDriveBackupMultipart(
     });
   };
 
-  let res = await doUpload(options.fileId);
+  let res = await doUpload(options.fileId, options.folderId);
 
   if (options.fileId && res.status === 404) {
-    res = await doUpload(null);
+    res = await doUpload(null, options.folderId);
   } else if (options.fileId && res.status === 403) {
     const errText = await res.clone().text().catch(() => '');
-    if (errText.includes('appNotAuthorizedToFile')) {
-      res = await doUpload(null);
+    if (!isDriveScopeOrTokenAuthError(res.status, errText) && !isDriveRateLimitResponse(res.status, errText)) {
+      res = await doUpload(null, options.folderId);
     }
   }
 
-  if (res.status === 401 || res.status === 403) {
-    throw new DriveAuthError(
-      'Permissão de gravação no Google Drive expirada ou pendente. Reconecte sua conta.'
-    );
+  // If the selected folder (e.g. a shared read-only "estudos" folder) rejects write with 403/404,
+  // fall back cleanly to Drive root so backup sync stays connected instead of failing in a loop.
+  if (
+    options.folderId &&
+    options.folderId !== 'root' &&
+    (res.status === 403 || res.status === 404)
+  ) {
+    const errText = await res.clone().text().catch(() => '');
+    if (!isDriveScopeOrTokenAuthError(res.status, errText) && !isDriveRateLimitResponse(res.status, errText)) {
+      res = await doUpload(null, 'root');
+    }
   }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isDriveScopeOrTokenAuthError(res.status, errText)) {
+      throw new DriveAuthError(
+        'Permissão de gravação no Google Drive expirada ou pendente. Reconecte sua conta.'
+      );
+    }
+    if (isDriveRateLimitResponse(res.status, errText)) {
+      throw new Error('Limite temporário de gravação do Google Drive atingido. Nova tentativa automática em instantes.');
+    }
     throw new Error(`Falha ao enviar backup para o Drive (${res.status}): ${errText}`);
   }
 
@@ -632,7 +653,7 @@ export async function listDriveBackupSnapshots(
 ): Promise<DriveFile[]> {
   const fields = encodeURIComponent('files(id, name, mimeType, modifiedTime, size, parents)');
   const parentFilter =
-    preferredFolderId && preferredFolderId !== 'root'
+    preferredFolderId && preferredFolderId !== 'root' && isValidDriveId(preferredFolderId)
       ? ` and '${preferredFolderId}' in parents`
       : '';
   const q = encodeURIComponent(
@@ -643,11 +664,11 @@ export async function listDriveBackupSnapshots(
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (res.status === 401 || res.status === 403) {
-    throw new DriveAuthError();
-  }
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (isDriveScopeOrTokenAuthError(res.status, errText)) {
+      throw new DriveAuthError();
+    }
     throw new Error(`Erro ao listar versões anteriores no Drive (${res.status}): ${errText}`);
   }
   const data = (await res.json()) as { files?: DriveFile[] };
@@ -655,11 +676,15 @@ export async function listDriveBackupSnapshots(
 }
 
 async function deleteDriveFileQuietly(accessToken: string, fileId: string): Promise<void> {
+  if (!isValidDriveId(fileId) || fileId === 'root') return;
   try {
-    await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
   } catch {
     // Ignore cleanup errors for old snapshots
   }

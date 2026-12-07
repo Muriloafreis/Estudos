@@ -44,12 +44,29 @@ export const getFirebaseIdToken = async (forceRefresh = false): Promise<string |
 };
 
 let isSigningIn = false;
+let explicitLogout = false;
 // Keep the OAuth access token strictly in memory (never in localStorage/sessionStorage).
+// Once obtained, keep it active in memory for the full browser window lifetime until
+// Google explicitly rejects it (401/insufficient scope) or the user signs out.
 let cachedAccessToken: string | null = null;
-let cachedTokenExpiresAt = 0;
 
 type TokenListener = (token: string | null, user: User | null) => void;
 const tokenListeners = new Set<TokenListener>();
+
+export function wasGoogleExplicitlyLoggedOut(): boolean {
+  return explicitLogout;
+}
+
+/**
+ * Synchronous snapshot of the live in-memory Google session so tab/view switches
+ * never flash a disconnected state or trigger redundant auth cycles.
+ */
+export function getCachedAuthSnapshot(): { user: User; accessToken: string } | null {
+  if (explicitLogout || !cachedAccessToken || !auth.currentUser) {
+    return null;
+  }
+  return { user: auth.currentUser, accessToken: cachedAccessToken };
+}
 
 function emitTokenChange(token: string | null, user: User | null) {
   tokenListeners.forEach((listener) => {
@@ -105,17 +122,15 @@ export const initAuth = (
   void persistenceReady.finally(() => {
     if (cancelled) return;
     unsubscribe = onAuthStateChanged(auth, (user: User | null) => {
+      if (cancelled) return;
       if (user) {
-        if (cachedAccessToken && Date.now() < cachedTokenExpiresAt) {
+        if (cachedAccessToken && !explicitLogout) {
           onAuthSuccess?.(user, cachedAccessToken);
         } else if (!isSigningIn) {
-          cachedAccessToken = null;
-          cachedTokenExpiresAt = 0;
           onAuthFailure?.(user);
         }
       } else {
         cachedAccessToken = null;
-        cachedTokenExpiresAt = 0;
         onAuthFailure?.(null);
       }
     });
@@ -134,6 +149,7 @@ export const googleSignIn = async (options?: {
 }): Promise<{ user: User; accessToken: string } | null> => {
   try {
     isSigningIn = true;
+    explicitLogout = false;
     await persistenceReady;
 
     const currentEmail = auth.currentUser?.email ?? null;
@@ -151,21 +167,18 @@ export const googleSignIn = async (options?: {
     }
 
     cachedAccessToken = credential.accessToken;
-    cachedTokenExpiresAt = Date.now() + 55 * 60 * 1000;
-    emitTokenChange(cachedAccessToken, result.user);
-    return { user: result.user, accessToken: cachedAccessToken };
+    emitTokenChange(credential.accessToken, result.user);
+    return { user: result.user, accessToken: credential.accessToken };
   } finally {
     isSigningIn = false;
   }
 };
 
 export const getAccessToken = async (): Promise<string | null> => {
-  if (cachedAccessToken && Date.now() < cachedTokenExpiresAt) {
-    return cachedAccessToken;
+  if (explicitLogout || !auth.currentUser) {
+    return null;
   }
-  cachedAccessToken = null;
-  cachedTokenExpiresAt = 0;
-  return null;
+  return cachedAccessToken;
 };
 
 export const ensureAccessTokenInteractive = async (): Promise<{
@@ -180,15 +193,15 @@ export const ensureAccessTokenInteractive = async (): Promise<{
 };
 
 export const clearCachedToken = () => {
+  if (cachedAccessToken === null) return;
   cachedAccessToken = null;
-  cachedTokenExpiresAt = 0;
   emitTokenChange(null, auth.currentUser);
 };
 
 export const logoutGoogle = async () => {
+  explicitLogout = true;
   await persistenceReady;
   await auth.signOut();
   cachedAccessToken = null;
-  cachedTokenExpiresAt = 0;
   emitTokenChange(null, null);
 };

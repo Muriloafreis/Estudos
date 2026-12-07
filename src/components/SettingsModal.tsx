@@ -62,6 +62,7 @@ interface SettingsModalProps {
   cloudFolderName: string | null;
   cloudBackupExists: boolean;
   cloudError: string | null;
+  cloudReconnectSeconds?: number | null;
   onConnectCloudDrive: () => Promise<void>;
   onManualBackupToDrive: () => Promise<void>;
   onPreviewRestoreFromDrive: () => Promise<CloudBackupPayload | null>;
@@ -95,6 +96,7 @@ export function SettingsModal({
   cloudFolderName,
   cloudBackupExists,
   cloudError,
+  cloudReconnectSeconds,
   onConnectCloudDrive,
   onManualBackupToDrive,
   onPreviewRestoreFromDrive,
@@ -586,8 +588,14 @@ export function SettingsModal({
                 {cloudStatus === 'syncing' && 'Sincronizando...'}
                 {cloudStatus === 'restoring' && 'Restaurando...'}
                 {cloudStatus === 'conflict' && 'Conflito detectado'}
-                {cloudStatus === 'needs_auth' && 'Drive desconectado'}
-                {cloudStatus === 'error' && 'Falha de sincronização'}
+                {cloudStatus === 'needs_auth' &&
+                  (cloudReconnectSeconds != null && cloudReconnectSeconds > 0
+                    ? `Tentando sincronizar em ${cloudReconnectSeconds}s...`
+                    : 'Drive desconectado')}
+                {cloudStatus === 'error' &&
+                  (cloudReconnectSeconds != null && cloudReconnectSeconds > 0
+                    ? `Tentando sincronizar em ${cloudReconnectSeconds}s...`
+                    : 'Falha de sincronização')}
                 {cloudStatus === 'idle' && 'Aguardando Drive'}
               </span>
             </div>

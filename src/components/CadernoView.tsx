@@ -29,8 +29,13 @@ import {
 import { formatChalkboardForCopy, studySessionToChalkboardDraft } from '../utils/chalkboard';
 import { getCustomOfficialDocsForSubject } from '../utils/officialDocsStorage';
 import { apiFetch } from '../utils/apiClient';
+import {
+  type ParsedApiQuotaInfo,
+  parseApiRateLimitOrFallback,
+} from '../utils/apiErrorHandling';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { toSafeExternalUrl } from '../utils/urlSafety';
+import { ApiQuotaNotice } from './ApiQuotaNotice';
 
 interface CadernoViewProps {
   state: StudyState;
@@ -75,6 +80,7 @@ export function CadernoView({
   const [genTopic, setGenTopic] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
+  const [genQuotaInfo, setGenQuotaInfo] = useState<ParsedApiQuotaInfo | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [copiedTextState, setCopiedTextState] = useState(false);
 
@@ -307,13 +313,21 @@ export function CadernoView({
         res,
         'Não foi possível ler a resposta da lousa.'
       );
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data,
+        defaultError: 'Não foi possível escrever a lousa.',
+        defaultFallbackLabel: 'Roteiro offline montado com suas anotações e cartões locais.',
+      });
       if (!res.ok) {
-        if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-          setCooldownSeconds(data.retryAfterSeconds);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
         }
-        throw new Error(data?.error || 'Não foi possível escrever a lousa.');
+        setGenQuotaInfo(parsedQuota);
+        throw new Error(parsedQuota.message || 'Não foi possível escrever a lousa.');
       }
       setCooldownSeconds(0);
+      setGenQuotaInfo(null);
 
       if (res.status === 202 && typeof data?.pendingRetryJobId === 'string') {
         setPendingJob({
@@ -536,14 +550,13 @@ export function CadernoView({
           )}
 
           {genError && (
-            <div className="rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 p-3 flex items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300">
-              <span>{genError}</span>
-              {cooldownSeconds > 0 && (
-                <span className="font-mono tabular-nums font-medium shrink-0">
-                  {cooldownSeconds}s
-                </span>
-              )}
-            </div>
+            <ApiQuotaNotice
+              message={genQuotaInfo?.message ?? genError}
+              isRateLimited={genQuotaInfo?.isRateLimited}
+              retryAfterSeconds={cooldownSeconds}
+              usedFallback={genQuotaInfo?.usedFallback}
+              fallbackLabel={genQuotaInfo?.fallbackLabel}
+            />
           )}
         </section>
 

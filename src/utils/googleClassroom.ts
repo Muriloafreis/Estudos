@@ -138,14 +138,17 @@ export interface ClassroomRosterMember {
 
 export class ClassroomAuthError extends Error {
   needsConsent: boolean;
+  isTokenExpired: boolean;
 
   constructor(
     message = 'Sessão expirada ou sem permissão do Google Classroom. Conecte novamente.',
-    needsConsent = false
+    needsConsent = false,
+    isTokenExpired = false
   ) {
     super(message);
     this.name = 'ClassroomAuthError';
     this.needsConsent = needsConsent;
+    this.isTokenExpired = isTokenExpired;
   }
 }
 
@@ -164,7 +167,7 @@ async function classroomFetch(
   });
 
   if (res.status === 401) {
-    throw new ClassroomAuthError('Sessão Google expirada. Conecte novamente.', false);
+    throw new ClassroomAuthError('Sessão Google expirada. Conecte novamente.', false, true);
   }
 
   if (res.status === 403) {
@@ -177,7 +180,8 @@ async function classroomFetch(
     ) {
       throw new ClassroomAuthError(
         'Sua conta ainda não autorizou as permissões do Google Classroom. Clique em conectar para liberar o acesso.',
-        true
+        true,
+        false
       );
     }
     throw new Error(

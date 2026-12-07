@@ -137,32 +137,48 @@ test('gamification 12x36: mantém sequência viva quando anteontem foi ativo e o
   assert.equal(disabledSummary.currentStreak, 0);
 });
 
-test('calendar preventive reminder: ativa sem recipientEmail e agenda fora do plantão 19h-7h e descanso 7h-14h', () => {
-  const now = new Date(2026, 10, 29, 21, 0, 0); // 2026-11-29 21:00 (durante plantão)
+test('calendar preventive reminder: respeita plantão/descanso e só envia e-mail com opt-in explícito', () => {
+  const duringShiftNow = new Date(2026, 10, 29, 21, 0, 0); // 2026-11-29 21:00 (durante plantão)
+  const offShiftNow = new Date(2026, 10, 30, 16, 0, 0); // 2026-11-30 16:00 (janela real de energia)
   const config = {
     ...getDefaultInactivityConfig(),
     enabled: true,
+    inactivityAlertsEnabled: true,
     nightShift12x36Enabled: true,
     shiftAnchorDate: '2026-11-29',
     thresholdHours: 24,
   };
 
-  // Última atividade há 30h -> em risco
+  // Última atividade há > 24h -> em risco, mas suprimido durante o plantão
   const state = createBaseState([new Date(2026, 10, 28, 15, 0, 0).toISOString()]);
-  const status = computeInactivityStatus(state, config, now);
+  const shiftStatus = computeInactivityStatus(state, config, duringShiftNow);
 
-  assert.equal(status.isAtRisk, true);
-  assert.equal(status.onNightShiftNow, true);
-  assert.equal(status.shouldTriggerAutoAlert, true);
+  assert.equal(shiftStatus.isAtRisk, true);
+  assert.equal(shiftStatus.onNightShiftNow, true);
+  assert.equal(shiftStatus.suppressionReason, 'on_shift');
+  assert.equal(shiftStatus.shouldTriggerAutoAlert, false);
 
-  const eventInput = buildPreventiveCalendarReminderInput(status, config);
-  const slotStart = new Date(eventInput.startDateTime!);
+  // Fora do plantão e descanso -> pode alertar, mas SEM e-mail quando emailOptIn é false (padrão)
+  const offShiftStatus = computeInactivityStatus(state, config, offShiftNow);
+  assert.equal(offShiftStatus.isAtRisk, true);
+  assert.equal(offShiftStatus.shouldTriggerAutoAlert, true);
+
+  const popupOnlyEvent = buildPreventiveCalendarReminderInput(offShiftStatus, config);
+  const slotStart = new Date(popupOnlyEvent.startDateTime!);
   const slotShift = getShiftStateAt(slotStart, config);
 
   assert.equal(slotShift.onShift, false);
   assert.equal(slotShift.justEndedShiftRecently, false);
-  assert.ok(Array.isArray(eventInput.reminderOverrides));
-  assert.equal(eventInput.reminderOverrides?.length, 2);
-  assert.equal(eventInput.reminderOverrides?.[0].method, 'popup');
-  assert.equal(eventInput.reminderOverrides?.[1].method, 'email');
+  assert.ok(Array.isArray(popupOnlyEvent.reminderOverrides));
+  assert.equal(popupOnlyEvent.reminderOverrides?.length, 1);
+  assert.equal(popupOnlyEvent.reminderOverrides?.[0].method, 'popup');
+
+  // Com opt-in explícito -> inclui lembrete por e-mail
+  const optInEvent = buildPreventiveCalendarReminderInput(offShiftStatus, {
+    ...config,
+    emailOptIn: true,
+  });
+  assert.equal(optInEvent.reminderOverrides?.length, 2);
+  assert.equal(optInEvent.reminderOverrides?.[0].method, 'popup');
+  assert.equal(optInEvent.reminderOverrides?.[1].method, 'email');
 });

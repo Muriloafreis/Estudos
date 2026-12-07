@@ -214,7 +214,7 @@ export function FlashcardsView({
                 )}
               </div>
 
-              <div className="text-xs text-slate-400 dark:text-slate-500">
+              <div className="text-xs text-slate-600 dark:text-slate-400">
                 {showBack ? 'Avalie sua lembrança usando os botões ou teclas 1, 2, 3' : 'Pressione Espaço para revelar a resposta'}
               </div>
             </div>

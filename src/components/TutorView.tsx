@@ -79,13 +79,25 @@ import {
   explanationToChalkboardDraft,
   revisionToChalkboardDraft,
 } from '../utils/chalkboard';
+import {
+  type DriveQuestionReference,
+  isSc200StudyContext,
+  toDriveQuestionRefPromptPayload,
+} from '../utils/driveQuestionRef';
+import { getDriveQuestionRefForExam } from '../utils/driveQuestionRefStorage';
 import { readCustomOfficialDocs, saveCustomOfficialDocs } from '../utils/officialDocsStorage';
 import { buildFollowUpScenarioPrompt } from '../utils/postErrorRemediation';
 import { apiFetch } from '../utils/apiClient';
+import {
+  type ParsedApiQuotaInfo,
+  parseApiRateLimitOrFallback,
+} from '../utils/apiErrorHandling';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { isCardDue } from '../utils/sm2';
 import { safeWriteLocalStorage } from '../utils/storageMigration';
 import { toSafeExternalUrl } from '../utils/urlSafety';
+import { ApiQuotaNotice } from './ApiQuotaNotice';
+import { SecurityBrainRefCard } from './SecurityBrainRefCard';
 
 interface TutorViewProps {
   state: StudyState;
@@ -321,6 +333,7 @@ export function TutorView({
   const [isDiagnosing, setIsDiagnosing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [diagnoseNotice, setDiagnoseNotice] = useState<string | null>(null);
+  const [quotaErrorInfo, setQuotaErrorInfo] = useState<ParsedApiQuotaInfo | null>(null);
   const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [questionRootCauses, setQuestionRootCauses] = useState<Record<string, ErrorRootCause>>({});
   const lastConsumedPromptIdRef = useRef<string | null>(null);
@@ -402,7 +415,20 @@ export function TutorView({
   const [customOfficialDocs, setCustomOfficialDocs] = useState<CustomOfficialDocEntry[]>(() =>
     readCustomOfficialDocs()
   );
+  const [sc200DriveRef, setSc200DriveRef] = useState<DriveQuestionReference | null>(() =>
+    getDriveQuestionRefForExam('SC-200')
+  );
   const [showOfficialDocsPanel, setShowOfficialDocsPanel] = useState(false);
+
+  useEffect(() => {
+    const syncDriveRef = () => setSc200DriveRef(getDriveQuestionRefForExam('SC-200'));
+    window.addEventListener('caderno-drive-question-ref-updated', syncDriveRef);
+    window.addEventListener('caderno-tutor-cache-updated', syncDriveRef);
+    return () => {
+      window.removeEventListener('caderno-drive-question-ref-updated', syncDriveRef);
+      window.removeEventListener('caderno-tutor-cache-updated', syncDriveRef);
+    };
+  }, []);
   const [showBlueprintPanel, setShowBlueprintPanel] = useState(false);
   const [liveDocsByKey, setLiveDocsByKey] = useState<
     Record<
@@ -840,6 +866,12 @@ export function TutorView({
         })),
         topicMastery: state.topicMastery ?? [],
         customOfficialDocs: customOfficialDocs.slice(0, 6),
+        driveQuestionReference: isSc200StudyContext({
+          certificationName: tutorTarget.certificationName,
+          subjectName: subjectMap.get(selectedSubjectId)?.name,
+        })
+          ? toDriveQuestionRefPromptPayload(sc200DriveRef, { maxItems: 6 })
+          : undefined,
       };
 
       const res = await apiFetch('/api/tutor/diagnose', {
@@ -851,13 +883,27 @@ export function TutorView({
         res,
         'Não foi possível ler o diagnóstico gerado pelo servidor.'
       );
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data,
+        defaultError: 'Não foi possível gerar o diagnóstico.',
+        defaultFallbackLabel: 'Diagnóstico local por métricas de cartões, erros e sessões.',
+      });
       if (!res.ok) {
-        if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-          setCooldownSeconds(data.retryAfterSeconds);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
         }
-        throw new Error(data?.error || 'Não foi possível gerar o diagnóstico.');
+        setQuotaErrorInfo(parsedQuota);
+        throw new Error(parsedQuota.message || 'Não foi possível gerar o diagnóstico.');
       }
-      setDiagnoseNotice(typeof data?.notice === 'string' ? data.notice : null);
+      setQuotaErrorInfo(parsedQuota.usedFallback ? parsedQuota : null);
+      setDiagnoseNotice(
+        parsedQuota.usedFallback
+          ? parsedQuota.message
+          : typeof data?.notice === 'string'
+            ? data.notice
+            : null
+      );
       if (typeof data?.pendingRetryJobId === 'string') {
         setPendingJob({
           jobId: data.pendingRetryJobId,
@@ -1016,6 +1062,18 @@ export function TutorView({
           customOfficialDocs: customOfficialDocs.filter(
             (d) => !targetSubject || d.subjectId === targetSubject.id || d.subjectId === '__all__'
           ),
+          driveQuestionReference: isSc200StudyContext({
+            certificationName: tutorTarget.certificationName,
+            subjectName: targetSubject?.name,
+          })
+            ? toDriveQuestionRefPromptPayload(sc200DriveRef, {
+                userMessage: trimmed,
+                recentTexts: messages
+                  .slice(-10)
+                  .map((m) => [m.text, m.guidedQuestion?.question ?? ''].join(' ')),
+                maxItems: 6,
+              })
+            : undefined,
         }),
       });
 
@@ -1023,13 +1081,21 @@ export function TutorView({
         res,
         'Não foi possível ler a resposta do professor particular.'
       );
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data,
+        defaultError: 'Erro na resposta do professor particular.',
+        defaultFallbackLabel: 'Modo offline/local de orientação.',
+      });
       if (!res.ok) {
-        if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-          setCooldownSeconds(data.retryAfterSeconds);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
         }
-        throw new Error(data?.error || 'Erro na resposta do professor particular.');
+        setQuotaErrorInfo(parsedQuota);
+        throw new Error(parsedQuota.message || 'Erro na resposta do professor particular.');
       }
       setCooldownSeconds(0);
+      setQuotaErrorInfo(null);
 
       if (res.status === 202 && typeof data?.pendingRetryJobId === 'string') {
         setPendingJob({
@@ -1234,17 +1300,23 @@ export function TutorView({
         `Não foi possível ler a explicação detalhada (HTTP ${res.status}).`
       );
 
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data,
+        defaultError: `Não foi possível gerar a explicação detalhada (HTTP ${res.status}).`,
+        defaultFallbackLabel: 'Documentação oficial local + roteiro estruturado.',
+      });
       if (!res.ok) {
-        if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-          setCooldownSeconds(data.retryAfterSeconds);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
         }
+        setQuotaErrorInfo(parsedQuota);
         throw new Error(
-          typeof data?.error === 'string' && data.error
-            ? data.error
-            : `Não foi possível gerar a explicação detalhada (HTTP ${res.status}).`
+          parsedQuota.message || `Não foi possível gerar a explicação detalhada (HTTP ${res.status}).`
         );
       }
       setCooldownSeconds(0);
+      setQuotaErrorInfo(null);
 
       if (res.status === 202 && typeof data?.pendingRetryJobId === 'string') {
         setPendingJob({
@@ -1383,6 +1455,18 @@ export function TutorView({
           customOfficialDocs: customOfficialDocs.filter(
             (d) => d.subjectId === targetSubject.id || d.subjectId === '__all__'
           ),
+          driveQuestionReference: isSc200StudyContext({
+            certificationName: tutorTarget.certificationName,
+            subjectName: targetSubject.name,
+          })
+            ? toDriveQuestionRefPromptPayload(sc200DriveRef, {
+                topic: chosenTopic,
+                recentTexts: messages
+                  .slice(-8)
+                  .map((m) => m.guidedQuestion?.question ?? ''),
+                maxItems: 6,
+              })
+            : undefined,
         }),
       });
 
@@ -1390,13 +1474,21 @@ export function TutorView({
         res,
         'Não foi possível ler a sessão de revisão gerada.'
       );
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data,
+        defaultError: 'Não foi possível gerar a sessão de revisão.',
+        defaultFallbackLabel: 'Bateria local com seus cartões e pontos fracos.',
+      });
       if (!res.ok) {
-        if (typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
-          setCooldownSeconds(data.retryAfterSeconds);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
         }
-        throw new Error(data?.error || 'Não foi possível gerar a sessão de revisão.');
+        setQuotaErrorInfo(parsedQuota);
+        throw new Error(parsedQuota.message || 'Não foi possível gerar a sessão de revisão.');
       }
       setCooldownSeconds(0);
+      setQuotaErrorInfo(null);
 
       if (res.status === 202 && typeof data?.pendingRetryJobId === 'string') {
         setPendingJob({
@@ -1461,6 +1553,12 @@ export function TutorView({
       }),
     [tutorTarget.certificationName, activeSubject?.name, targetLabel, activeSubject?.id]
   );
+
+  const isSc200Active = isSc200StudyContext({
+    examCode: activeAdaptiveCertKey,
+    certificationName: tutorTarget.certificationName,
+    subjectName: activeSubject?.name,
+  });
 
   const adaptiveGapSummary = useMemo(() => {
     const subjDecks = new Set(
@@ -2352,7 +2450,7 @@ export function TutorView({
                         style={{ width: `${progressPct}%` }}
                       />
                     </div>
-                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 text-[10px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
                       {MICROSOFT_SECURITY_TRAIL.map((stage, idx) => {
                         const reached = activeIdx >= idx;
                         const isCurr = activeIdx === idx;
@@ -2413,7 +2511,7 @@ export function TutorView({
                                     ? 'text-blue-700 dark:text-blue-300 font-medium'
                                     : stageSubject
                                       ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-slate-400 dark:text-slate-500'
+                                      : 'text-slate-600 dark:text-slate-400'
                                 }`}
                               >
                                 {isSelected ? 'Ativa' : stageSubject ? 'Criada' : 'Auto'}
@@ -2660,6 +2758,14 @@ export function TutorView({
         </div>
       </div>
 
+      {isSc200Active && (
+        <SecurityBrainRefCard
+          examCode="SC-200"
+          variant="tutor"
+          activeRef={sc200DriveRef}
+        />
+      )}
+
       {/* Professor's Official Documentation Knowledge Base Bar & Collapsible Inspector */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -2745,7 +2851,7 @@ export function TutorView({
                   <span className="font-semibold text-blue-700 dark:text-blue-300">
                     Resumo consultado na documentação oficial online
                   </span>
-                  <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                  <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-400">
                     {new Date(currentLiveDocs.fetchedAt).toLocaleTimeString('pt-BR', {
                       hour: '2-digit',
                       minute: '2-digit',
@@ -3286,14 +3392,13 @@ export function TutorView({
             )}
 
             {reviewError && (
-              <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-xl p-4 flex items-center justify-between gap-3 text-xs sm:text-sm text-red-700 dark:text-red-300">
-                <span>{reviewError}</span>
-                {cooldownSeconds > 0 && (
-                  <span className="font-mono tabular-nums font-medium shrink-0">
-                    {cooldownSeconds}s
-                  </span>
-                )}
-              </div>
+              <ApiQuotaNotice
+                message={quotaErrorInfo?.message ?? reviewError}
+                isRateLimited={quotaErrorInfo?.isRateLimited}
+                retryAfterSeconds={cooldownSeconds}
+                usedFallback={quotaErrorInfo?.usedFallback}
+                fallbackLabel={quotaErrorInfo?.fallbackLabel}
+              />
             )}
 
             {isReviewLoading && (
@@ -4156,46 +4261,37 @@ export function TutorView({
             )}
 
             {explainError && (
-              <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm text-red-700 dark:text-red-300">
-                <span className="min-w-0 flex-1">{explainError}</span>
-                <div className="flex items-center gap-2 shrink-0">
-                  {cooldownSeconds > 0 && (
-                    <span className="font-mono tabular-nums font-medium">
-                      {cooldownSeconds}s
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    disabled={isExplaining}
-                    onClick={() => {
-                      if (lastExplainAttempt) {
-                        void handleGenerateDetailedExplanation(
-                          lastExplainAttempt.topic,
-                          lastExplainAttempt.depth,
-                          {
-                            reloadLesson: lastExplainAttempt.reloadLesson,
-                            forceRefresh: true,
-                          }
-                        );
-                      } else if (activeLesson) {
-                        void handleGenerateDetailedExplanation(
-                          activeLesson.topic === activeLesson.subjectName ? '' : activeLesson.topic,
-                          activeLesson.depth,
-                          { reloadLesson: activeLesson, forceRefresh: true }
-                        );
-                      } else {
-                        void handleGenerateDetailedExplanation(undefined, undefined, {
-                          forceRefresh: true,
-                        });
+              <ApiQuotaNotice
+                message={quotaErrorInfo?.message ?? explainError}
+                isRateLimited={quotaErrorInfo?.isRateLimited}
+                retryAfterSeconds={cooldownSeconds}
+                usedFallback={quotaErrorInfo?.usedFallback}
+                fallbackLabel={quotaErrorInfo?.fallbackLabel}
+                onRetry={() => {
+                  if (lastExplainAttempt) {
+                    void handleGenerateDetailedExplanation(
+                      lastExplainAttempt.topic,
+                      lastExplainAttempt.depth,
+                      {
+                        reloadLesson: lastExplainAttempt.reloadLesson,
+                        forceRefresh: true,
                       }
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-900 text-red-700 dark:text-red-200 border border-red-200 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-900/40 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${isExplaining ? 'animate-spin' : ''}`} />
-                    <span>Tentar novamente</span>
-                  </button>
-                </div>
-              </div>
+                    );
+                  } else if (activeLesson) {
+                    void handleGenerateDetailedExplanation(
+                      activeLesson.topic === activeLesson.subjectName ? '' : activeLesson.topic,
+                      activeLesson.depth,
+                      { reloadLesson: activeLesson, forceRefresh: true }
+                    );
+                  } else {
+                    void handleGenerateDetailedExplanation(undefined, undefined, {
+                      forceRefresh: true,
+                    });
+                  }
+                }}
+                retryLabel="Tentar novamente"
+                retryDisabled={isExplaining}
+              />
             )}
 
             {isExplaining && (
@@ -5071,7 +5167,7 @@ export function TutorView({
                       msg.role === 'user' ? 'items-end' : 'items-start'
                     }`}
                   >
-                    <div className="flex items-center gap-2 text-xs text-slate-400 dark:text-slate-500 mb-1">
+                    <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1">
                       <span>{msg.role === 'user' ? 'Você' : 'Professor Particular'}</span>
                       {msg.role === 'tutor' &&
                         (msg.groundingStatus === 'unverified' ||
@@ -5578,7 +5674,7 @@ export function TutorView({
 
               {isSending && (
                 <div className="flex flex-col items-start">
-                  <div className="text-xs text-slate-400 dark:text-slate-500 mb-1">
+                  <div className="text-xs text-slate-600 dark:text-slate-400 mb-1">
                     Professor Particular
                   </div>
                   <div className="bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 rounded-xl px-4 py-3 text-sm">
@@ -5603,20 +5699,25 @@ export function TutorView({
             )}
 
             {diagnoseNotice && (!pendingJob || pendingJob.kind !== 'tutor_diagnose') && (
-              <div className="mx-5 mb-3 px-3.5 py-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200">
-                {diagnoseNotice}
-              </div>
+              <ApiQuotaNotice
+                className="mx-5 mb-3"
+                usedFallback={true}
+                isRateLimited={cooldownSeconds > 0}
+                retryAfterSeconds={cooldownSeconds}
+                fallbackLabel="Diagnóstico local baseado em seus cartões, sessões e histórico de acertos."
+                message={diagnoseNotice}
+              />
             )}
 
             {errorMsg && (
-              <div className="mx-5 mb-3 px-3.5 py-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
-                <span>{errorMsg}</span>
-                {cooldownSeconds > 0 && (
-                  <span className="font-mono tabular-nums font-medium shrink-0">
-                    {cooldownSeconds}s
-                  </span>
-                )}
-              </div>
+              <ApiQuotaNotice
+                className="mx-5 mb-3"
+                message={quotaErrorInfo?.message ?? errorMsg}
+                isRateLimited={quotaErrorInfo?.isRateLimited}
+                retryAfterSeconds={cooldownSeconds}
+                usedFallback={quotaErrorInfo?.usedFallback}
+                fallbackLabel={quotaErrorInfo?.fallbackLabel}
+              />
             )}
 
             {/* Composer */}

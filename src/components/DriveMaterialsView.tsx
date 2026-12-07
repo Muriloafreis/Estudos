@@ -1,9 +1,7 @@
 import { User } from 'firebase/auth';
 import {
-  Check,
   ChevronRight,
   ExternalLink,
-  FileSearch,
   FileText,
   Folder,
   FolderSearch,
@@ -14,15 +12,16 @@ import {
   Search,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { GeneratedSubjectPlan } from '../hooks/useStudyStore';
 import { Subject } from '../types/study';
 import {
   clearCachedToken,
   ensureAccessTokenInteractive,
   getAccessToken,
+  getCachedAuthSnapshot,
   googleSignIn,
   initAuth,
   logoutGoogle,
+  subscribeTokenChange,
 } from '../utils/googleAuth';
 import {
   DOC_MIME,
@@ -31,7 +30,6 @@ import {
   FOLDER_MIME,
   SHEET_MIME,
   SLIDE_MIME,
-  collectDriveTreeRecursively,
   fetchDrivePdfBlobUrl,
   fetchDriveTextContent,
   findEstudosFolders,
@@ -41,10 +39,14 @@ import {
   listFolderContents,
 } from '../utils/googleDrive';
 import { saveBackupFolder } from '../utils/googleDriveBackup';
-import { apiFetch } from '../utils/apiClient';
-import { safeReadJsonResponse } from '../utils/safeJsonFetch';
+import {
+  type DriveMaterialsAutoSyncResult,
+  getLastDriveMaterialsSyncResult,
+} from '../utils/driveMaterialsAutoSync';
+import { type ParsedApiQuotaInfo } from '../utils/apiErrorHandling';
 import { safeWriteLocalStorage } from '../utils/storageMigration';
 import { toSafeExternalUrl } from '../utils/urlSafety';
+import { ApiQuotaNotice } from './ApiQuotaNotice';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface DriveMaterialsViewProps {
@@ -52,23 +54,17 @@ interface DriveMaterialsViewProps {
   onImportToNote: (subjectId: string, title: string, content: string) => void;
   onCreateTaskFromFile: (subjectId: string, fileName: string) => void;
   onStartFocusOnFile: (subjectId: string, fileName: string) => void;
-  onApplyGeneratedSubjects: (plans: GeneratedSubjectPlan[], mode: 'replace' | 'merge') => void;
+  onSyncDriveMaterials: (
+    token: string,
+    folder: { id: string; name: string },
+    options?: { notifyWhenNoChanges?: boolean }
+  ) => Promise<void>;
+  cloudReconnectSeconds?: number | null;
 }
 
 interface BreadcrumbItem {
   id: string;
   name: string;
-}
-
-interface AnalysisResult {
-  summary: string;
-  subjects: GeneratedSubjectPlan[];
-  stats: {
-    totalFilesScanned: number;
-    totalFoldersScanned?: number;
-    textFilesRead: number;
-    pdfFilesRead: number;
-  };
 }
 
 interface CachedDriveFolderEntry {
@@ -143,11 +139,13 @@ export function DriveMaterialsView({
   onImportToNote,
   onCreateTaskFromFile,
   onStartFocusOnFile,
-  onApplyGeneratedSubjects,
+  onSyncDriveMaterials,
+  cloudReconnectSeconds,
 }: DriveMaterialsViewProps) {
-  const [needsAuth, setNeedsAuth] = useState(true);
-  const [hasLiveToken, setHasLiveToken] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const initialAuth = getCachedAuthSnapshot();
+  const [needsAuth, setNeedsAuth] = useState(!initialAuth);
+  const [hasLiveToken, setHasLiveToken] = useState(Boolean(initialAuth));
+  const [user, setUser] = useState<User | null>(initialAuth?.user ?? null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
@@ -170,11 +168,14 @@ export function DriveMaterialsView({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [targetSubjectId, setTargetSubjectId] = useState(subjects[0]?.id ?? '');
 
-  // Drive-to-Subjects analysis state
+  // Automatic Drive-to-Subjects sync state
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
-  const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
-  const [selectedPlanIndices, setSelectedPlanIndices] = useState<Set<number>>(new Set());
+  const [analyzeQuotaInfo, setAnalyzeQuotaInfo] = useState<ParsedApiQuotaInfo | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+  const [autoSyncSummary, setAutoSyncSummary] = useState<DriveMaterialsAutoSyncResult | null>(() =>
+    getLastDriveMaterialsSyncResult()
+  );
 
   const activePdfUrlRef = useRef<string | null>(null);
 
@@ -197,19 +198,76 @@ export function DriveMaterialsView({
     }
   }, [subjects, targetSubjectId]);
 
-  const autoTriggeredRef = useRef(false);
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const id = window.setInterval(() => {
+      setCooldownSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownSeconds]);
+
+  // Listen to global automatic Drive materials sync lifecycle events
+  useEffect(() => {
+    const handleSyncing = () => {
+      setAnalyzing(true);
+      setAnalyzeError(null);
+    };
+    const handleSynced = (event: Event) => {
+      const detail = (event as CustomEvent<DriveMaterialsAutoSyncResult>).detail;
+      setAnalyzing(false);
+      if (detail) {
+        setAutoSyncSummary(detail);
+        if (detail.quotaInfo) {
+          setAnalyzeQuotaInfo(detail.quotaInfo);
+          if (detail.quotaInfo.retryAfterSeconds > 0) {
+            setCooldownSeconds(detail.quotaInfo.retryAfterSeconds);
+          }
+        } else {
+          setAnalyzeQuotaInfo(null);
+          setCooldownSeconds(0);
+        }
+        setAnalyzeError(null);
+      }
+    };
+    const handleSyncError = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      setAnalyzing(false);
+      if (detail?.message) {
+        setAnalyzeError(detail.message);
+      }
+    };
+
+    window.addEventListener('caderno-drive-materials-syncing', handleSyncing);
+    window.addEventListener('caderno-drive-materials-synced', handleSynced);
+    window.addEventListener('caderno-drive-materials-sync-error', handleSyncError);
+    return () => {
+      window.removeEventListener('caderno-drive-materials-syncing', handleSyncing);
+      window.removeEventListener('caderno-drive-materials-synced', handleSynced);
+      window.removeEventListener('caderno-drive-materials-sync-error', handleSyncError);
+    };
+  }, []);
 
   const userRef = useRef<User | null>(null);
   useEffect(() => {
     userRef.current = user;
   }, [user]);
+  const breadcrumbsRef = useRef<BreadcrumbItem[]>([]);
+  useEffect(() => {
+    breadcrumbsRef.current = breadcrumbs;
+  }, [breadcrumbs]);
+  const hasLiveTokenRef = useRef(false);
+  useEffect(() => {
+    hasLiveTokenRef.current = hasLiveToken;
+  }, [hasLiveToken]);
+  const isManualAuthActionRef = useRef(false);
 
   const loadFolder = useCallback(
     async (
       folder: BreadcrumbItem,
       trail: BreadcrumbItem[],
       explicitToken?: string,
-      explicitUser?: User | null
+      explicitUser?: User | null,
+      options?: { autoSyncMaterials?: boolean; notifyWhenNoChanges?: boolean }
     ) => {
       const token = explicitToken ?? (await getAccessToken());
       if (!token) {
@@ -238,6 +296,13 @@ export function DriveMaterialsView({
           saveDriveFolderToCatalog(activeUser.uid, activeUser.email, trail, files);
           setLastSyncedAt(Date.now());
         }
+
+        // Automatically read materials and create/update subjects whenever Drive syncs
+        if (options?.autoSyncMaterials !== false && trail[0]) {
+          void onSyncDriveMaterials(token, trail[0], {
+            notifyWhenNoChanges: options?.notifyWhenNoChanges,
+          });
+        }
         return true;
       } catch (err) {
         if (err instanceof DriveAuthError) {
@@ -252,7 +317,7 @@ export function DriveMaterialsView({
         setLoadingFiles(false);
       }
     },
-    []
+    [onSyncDriveMaterials]
   );
 
   const initializeEstudosFolder = useCallback(
@@ -330,7 +395,39 @@ export function DriveMaterialsView({
         setNeedsAuth(true);
       }
     );
-    return () => unsubscribe();
+    const unsubscribeToken = subscribeTokenChange((token, nextUser) => {
+      if (token) {
+        const wasDisconnected = !hasLiveTokenRef.current;
+        hasLiveTokenRef.current = true;
+        setHasLiveToken(true);
+        setNeedsAuth(false);
+        setAuthError(null);
+        if (nextUser) {
+          setUser(nextUser);
+        }
+        if (wasDisconnected && !isManualAuthActionRef.current) {
+          const activeTrail = breadcrumbsRef.current;
+          const activeUser = nextUser ?? userRef.current;
+          if (activeTrail.length > 0) {
+            const current = activeTrail[activeTrail.length - 1];
+            void loadFolder(current, activeTrail, token, activeUser);
+          } else {
+            void initializeEstudosFolder(token, activeUser);
+          }
+        }
+      } else {
+        hasLiveTokenRef.current = false;
+        setHasLiveToken(false);
+        if (!nextUser) {
+          setUser(null);
+        }
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeToken();
+    };
   }, [initializeEstudosFolder, loadFolder]);
 
   const obtainLiveToken = useCallback(async (): Promise<string | null> => {
@@ -364,6 +461,7 @@ export function DriveMaterialsView({
   }, []);
 
   const handleLogin = async (forceAccountSwitch = false) => {
+    isManualAuthActionRef.current = true;
     setIsLoggingIn(true);
     setAuthError(null);
     try {
@@ -388,6 +486,7 @@ export function DriveMaterialsView({
           : 'Não foi possível conectar ao Google Drive. Tente novamente.'
       );
     } finally {
+      isManualAuthActionRef.current = false;
       setIsLoggingIn(false);
     }
   };
@@ -442,7 +541,9 @@ export function DriveMaterialsView({
       }
       const token = liveToken ?? (await obtainLiveToken());
       if (!token) return;
-      await loadFolder({ id: file.id, name: file.name }, nextTrail, token);
+      await loadFolder({ id: file.id, name: file.name }, nextTrail, token, undefined, {
+        autoSyncMaterials: false,
+      });
       return;
     }
 
@@ -508,194 +609,23 @@ export function DriveMaterialsView({
 
     const token = liveToken ?? (await obtainLiveToken());
     if (!token) return;
-    await loadFolder(targetFolder, targetTrail, token);
-  };
-
-  const runAnalysisForFolder = useCallback(
-    async (rootFolder: BreadcrumbItem) => {
-      const token = await obtainLiveToken();
-      if (!token) return;
-
-      setAnalyzing(true);
-      setAnalyzeError(null);
-      setAnalysisResult(null);
-
-      try {
-        const tree = await collectDriveTreeRecursively(
-          token,
-          rootFolder.id,
-          rootFolder.name
-        );
-
-        if (tree.files.length === 0 && tree.folders.length === 0) {
-          setAnalyzeError(`Nenhum arquivo ou pasta foi encontrado dentro de "${rootFolder.name}".`);
-          return;
-        }
-
-        const res = await apiFetch('/api/analyze-drive-materials', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Google-Access-Token': token,
-          },
-          body: JSON.stringify({
-            folderName: rootFolder.name,
-            folders: tree.folders.map((f) => ({
-              name: f.name,
-              folderPath: f.folderPath,
-              depth: f.depth,
-            })),
-            files: tree.files.map((f) => ({
-              id: f.id,
-              name: f.name,
-              mimeType: f.mimeType,
-              folderPath: f.folderPath,
-              size: f.size,
-            })),
-          }),
-        });
-
-        const data = await safeReadJsonResponse<any>(
-          res,
-          'Não foi possível ler a análise dos materiais do Drive.'
-        );
-        if (!res.ok) {
-          if (res.status === 401 && String(data?.error || '').toLowerCase().includes('drive')) {
-            clearCachedToken();
-            setHasLiveToken(false);
-          }
-          throw new Error(data?.error || 'Falha ao ler e organizar os materiais.');
-        }
-
-        const generated = data as AnalysisResult;
-        // Sempre exibir prévia para confirmação explícita do usuário antes de alterar o workspace ou backup no Drive.
-        setAnalysisResult(generated);
-        setSelectedPlanIndices(new Set(generated.subjects.map((_, i) => i)));
-      } catch (err) {
-        if (err instanceof DriveAuthError) {
-          clearCachedToken();
-          setHasLiveToken(false);
-          setAuthError(err.message);
-        } else {
-          setAnalyzeError(
-            err instanceof Error
-              ? err.message
-              : 'Erro ao analisar os materiais da pasta no Google Drive.'
-          );
-        }
-      } finally {
-        setAnalyzing(false);
-      }
-    },
-    [obtainLiveToken]
-  );
-
-  const handleAnalyzeMaterials = async () => {
-    const rootFolder = breadcrumbs[0];
-    if (!rootFolder) return;
-    await runAnalysisForFolder(rootFolder);
-  };
-
-  const handleCreateSubjectsFromFoldersOnly = async () => {
-    const rootFolder = breadcrumbs[0];
-    if (!rootFolder) return;
-    const token = await obtainLiveToken();
-    if (!token) return;
-
-    setAnalyzing(true);
-    setAnalyzeError(null);
-    try {
-      const tree = await collectDriveTreeRecursively(
-        token,
-        rootFolder.id,
-        rootFolder.name
-      );
-
-      const palette = ['#1D4ED8', '#059669', '#D97706', '#DC2626', '#7C3AED', '#0284C7'];
-      const groups = new Map<string, string[]>();
-
-      // Ensure every top-level subfolder becomes a subject even if it only contains nested folders
-      for (const folder of tree.folders) {
-        if (folder.depth === 1) {
-          groups.set(folder.name, []);
-        }
-      }
-
-      for (const file of tree.files) {
-        const prefix = `${rootFolder.name}/`;
-        const relative =
-          file.folderPath === rootFolder.name
-            ? ''
-            : file.folderPath.startsWith(prefix)
-            ? file.folderPath.slice(prefix.length)
-            : file.folderPath;
-        const topFolder = relative.split('/').filter(Boolean)[0];
-        const subjectName = topFolder || file.name.replace(/\.[^/.]+$/, '');
-        const existing = groups.get(subjectName) ?? [];
-        existing.push(file.name);
-        groups.set(subjectName, existing);
-      }
-
-      const plans: GeneratedSubjectPlan[] = Array.from(groups.entries()).map(
-        ([name, fileNames], idx) => ({
-          name,
-          color: palette[idx % palette.length],
-          sourceFiles: fileNames,
-          note: {
-            title: `Guia de estudo: ${name}`,
-            cues: fileNames.map((f) => `- ${f}`).join('\n'),
-            content: `Arquivos encontrados na pasta do Google Drive:\n${fileNames.map((f) => `• ${f}`).join('\n')}`,
-            summary: `Matéria organizada a partir de ${fileNames.length} arquivo(s) em ${rootFolder.name}.`,
-          },
-          flashcards: [],
-          tasks: fileNames.slice(0, 3).map((f) => ({
-            title: `Estudar material: ${f}`,
-            estimatedMinutes: 30,
-            priority: 'medium',
-          })),
-        })
-      );
-
-      if (plans.length > 0) {
-        onApplyGeneratedSubjects(plans, subjects.length === 0 ? 'replace' : 'merge');
-        setAnalyzeError(null);
-      }
-    } catch {
-      setAnalyzeError('Não foi possível listar as subpastas do Drive.');
-    } finally {
-      setAnalyzing(false);
-    }
-  };
-
-  useEffect(() => {
-    if (
-      hasLiveToken &&
-      !needsAuth &&
-      subjects.length === 0 &&
-      breadcrumbs.length > 0 &&
-      !autoTriggeredRef.current &&
-      !analyzing
-    ) {
-      autoTriggeredRef.current = true;
-      void runAnalysisForFolder(breadcrumbs[0]);
-    }
-  }, [hasLiveToken, needsAuth, subjects.length, breadcrumbs, analyzing, runAnalysisForFolder]);
-
-  const togglePlanIndex = (idx: number) => {
-    setSelectedPlanIndices((prev) => {
-      const next = new Set(prev);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
-      return next;
+    await loadFolder(targetFolder, targetTrail, token, undefined, {
+      autoSyncMaterials: false,
     });
   };
 
-  const handleApplyAnalysis = (mode: 'replace' | 'merge') => {
-    if (!analysisResult) return;
-    const chosen = analysisResult.subjects.filter((_, idx) => selectedPlanIndices.has(idx));
-    if (chosen.length === 0) return;
-    onApplyGeneratedSubjects(chosen, mode);
-    setAnalysisResult(null);
+  const handleRefreshAndSync = async () => {
+    const token = await obtainLiveToken();
+    if (!token) return;
+    const current = breadcrumbs[breadcrumbs.length - 1];
+    if (current) {
+      await loadFolder(current, breadcrumbs, token, undefined, {
+        autoSyncMaterials: true,
+        notifyWhenNoChanges: true,
+      });
+    } else {
+      await initializeEstudosFolder(token);
+    }
   };
 
   const filteredItems = items.filter((item) =>
@@ -785,28 +715,6 @@ export function DriveMaterialsView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {breadcrumbs.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleAnalyzeMaterials}
-                  disabled={analyzing || loadingFolders}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed rounded-lg transition-colors whitespace-nowrap"
-                >
-                  <FileSearch className="h-3.5 w-3.5" />
-                  <span>{analyzing ? 'Lendo materiais...' : 'Ler materiais e criar matérias'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCreateSubjectsFromFoldersOnly}
-                  disabled={analyzing || loadingFolders}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-                >
-                  <Folder className="h-3.5 w-3.5" />
-                  <span>Separar por pastas</span>
-                </button>
-              </>
-            )}
             <button
               type="button"
               onClick={handleOpenFolderPicker}
@@ -817,17 +725,14 @@ export function DriveMaterialsView({
             </button>
             <button
               type="button"
-              onClick={async () => {
-                const token = await obtainLiveToken();
-                if (!token) return;
-                const current = breadcrumbs[breadcrumbs.length - 1];
-                if (current) await loadFolder(current, breadcrumbs, token);
-                else await initializeEstudosFolder(token);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
+              onClick={handleRefreshAndSync}
+              disabled={analyzing || loadingFiles || loadingFolders}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingFiles || loadingFolders ? 'animate-spin' : ''}`} />
-              <span>Atualizar</span>
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loadingFiles || loadingFolders || analyzing ? 'animate-spin' : ''}`}
+              />
+              <span>{analyzing ? 'Sincronizando...' : 'Atualizar'}</span>
             </button>
             <button
               type="button"
@@ -850,9 +755,16 @@ export function DriveMaterialsView({
 
         {!hasLiveToken && (
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-xs text-slate-600 dark:text-slate-400">
-              Sua conta Google e seus arquivos foram preservados. Para abrir PDFs novos ou atualizar o Drive após recarregar a página, confirme a sessão temporária com 1 clique:
-            </p>
+            <div className="space-y-1">
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Sua conta Google e seus arquivos foram preservados. Para abrir PDFs novos ou atualizar o Drive após recarregar a página, confirme a sessão temporária com 1 clique:
+              </p>
+              {cloudReconnectSeconds != null && cloudReconnectSeconds > 0 && (
+                <p className="text-xs font-medium text-blue-600 dark:text-blue-400 tabular-nums">
+                  Google Drive desconectado — tentando sincronizar automaticamente em {cloudReconnectSeconds}s...
+                </p>
+              )}
+            </div>
             <div className="shrink-0">
               <GoogleSignInButton onClick={() => handleLogin(false)} loading={isLoggingIn} />
             </div>
@@ -864,144 +776,54 @@ export function DriveMaterialsView({
         )}
       </section>
 
-      {analyzeError && (
-        <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <p className="text-sm text-red-700 dark:text-red-300">{analyzeError}</p>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleAnalyzeMaterials}
-              disabled={analyzing}
-              className="px-3.5 py-1.5 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors whitespace-nowrap"
-            >
-              Tentar novamente
-            </button>
-            <button
-              type="button"
-              onClick={handleCreateSubjectsFromFoldersOnly}
-              disabled={analyzing}
-              className="px-3.5 py-1.5 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
-            >
-              Criar matérias pelas pastas
-            </button>
-          </div>
-        </div>
+      {(analyzeError || (analyzeQuotaInfo && analyzeQuotaInfo.isRateLimited)) && (
+        <ApiQuotaNotice
+          message={analyzeQuotaInfo?.message ?? analyzeError ?? ''}
+          isRateLimited={analyzeQuotaInfo?.isRateLimited}
+          retryAfterSeconds={cooldownSeconds}
+          usedFallback={analyzeQuotaInfo?.usedFallback}
+          fallbackLabel={analyzeQuotaInfo?.fallbackLabel}
+          onRetry={handleRefreshAndSync}
+          retryLabel="Tentar sincronizar novamente"
+          retryDisabled={analyzing}
+        />
       )}
 
       {analyzing && (
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-2">
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-1.5">
           <div className="flex items-center gap-2.5 text-sm font-medium text-slate-900 dark:text-slate-100">
-            <RefreshCw className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin" />
-            <span>Lendo os arquivos da pasta "{breadcrumbs[0]?.name}" e organizando as matérias...</span>
+            <RefreshCw className="h-4 w-4 text-blue-600 dark:text-blue-400 animate-spin shrink-0" />
+            <span>
+              Sincronizando materiais da pasta "{breadcrumbs[0]?.name || 'estudos'}" e atualizando matérias automaticamente...
+            </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Extraindo conteúdo de documentos, PDFs e subpastas para gerar matérias, resumos Cornell, flashcards e tarefas.
+            Os novos documentos, PDFs e subpastas são lidos e mesclados automaticamente sem apagar seu progresso existente.
           </p>
         </section>
       )}
 
-      {analysisResult && (
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-            <div className="space-y-1">
-              <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                {analysisResult.stats.totalFoldersScanned !== undefined
-                  ? `${analysisResult.stats.totalFoldersScanned} pastas · `
-                  : ''}
-                {analysisResult.stats.totalFilesScanned} arquivos analisados · {analysisResult.stats.textFilesRead} textos lidos · {analysisResult.stats.pdfFilesRead} PDFs lidos
-              </div>
-              <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Matérias identificadas no seu Drive ({analysisResult.subjects.length})
-              </h3>
-              <p className="text-sm text-slate-600 dark:text-slate-400">
-                {analysisResult.summary}
-              </p>
+      {!analyzing && autoSyncSummary && autoSyncSummary.plans.length > 0 && (
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              Sincronização automática ·{' '}
+              {autoSyncSummary.stats.totalFoldersScanned !== undefined
+                ? `${autoSyncSummary.stats.totalFoldersScanned} pastas · `
+                : ''}
+              {autoSyncSummary.stats.totalFilesScanned} arquivos
+              {autoSyncSummary.usedFallback
+                ? ' · fallback por estrutura de pastas'
+                : ` · ${autoSyncSummary.stats.textFilesRead} textos · ${autoSyncSummary.stats.pdfFilesRead} PDFs`}
             </div>
-
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={selectedPlanIndices.size === 0}
-                onClick={() => handleApplyAnalysis('replace')}
-                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap"
-              >
-                Substituir matérias atuais
-              </button>
-              <button
-                type="button"
-                disabled={selectedPlanIndices.size === 0}
-                onClick={() => handleApplyAnalysis('merge')}
-                className="px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap"
-              >
-                Adicionar às existentes
-              </button>
-              <button
-                type="button"
-                onClick={() => setAnalysisResult(null)}
-                className="px-3 py-2 text-xs text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
-              >
-                Descartar
-              </button>
-            </div>
+            <p className="text-xs text-slate-700 dark:text-slate-300 truncate">
+              {autoSyncSummary.summary}
+            </p>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {analysisResult.subjects.map((plan, idx) => {
-              const checked = selectedPlanIndices.has(idx);
-              return (
-                <button
-                  key={`${plan.name}-${idx}`}
-                  type="button"
-                  onClick={() => togglePlanIndex(idx)}
-                  className={`text-left p-4 rounded-xl border transition-colors ${
-                    checked
-                      ? 'border-blue-600 dark:border-blue-500 bg-slate-50/80 dark:bg-slate-800/40'
-                      : 'border-slate-200 dark:border-slate-800 opacity-60'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span
-                        className="h-3 w-3 rounded-sm shrink-0"
-                        style={{ backgroundColor: plan.color }}
-                        aria-hidden="true"
-                      />
-                      <h4 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {plan.name}
-                      </h4>
-                    </div>
-                    <span
-                      className={`h-5 w-5 rounded flex items-center justify-center border shrink-0 ${
-                        checked
-                          ? 'bg-blue-600 border-blue-600 text-white'
-                          : 'border-slate-300 dark:border-slate-700'
-                      }`}
-                    >
-                      {checked && <Check className="h-3.5 w-3.5" />}
-                    </span>
-                  </div>
-
-                  <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                    {plan.note?.title ? '1 anotação Cornell' : 'Sem anotação'} ·{' '}
-                    <span className="tabular-nums">{plan.flashcards?.length ?? 0} flashcards</span> ·{' '}
-                    <span className="tabular-nums">{plan.tasks?.length ?? 0} tarefas</span>
-                  </div>
-
-                  {plan.sourceFiles?.length > 0 && (
-                    <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 truncate">
-                      Fontes: {plan.sourceFiles.join(', ')}
-                    </p>
-                  )}
-
-                  {plan.note?.summary && (
-                    <p className="mt-2 text-xs text-slate-700 dark:text-slate-300 line-clamp-2 leading-relaxed">
-                      {plan.note.summary}
-                    </p>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+          <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums shrink-0">
+            {autoSyncSummary.plans.length}{' '}
+            {autoSyncSummary.plans.length === 1 ? 'matéria' : 'matérias'}
+          </span>
         </section>
       )}
 

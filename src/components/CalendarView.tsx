@@ -23,6 +23,7 @@ import {
   clearCachedToken,
   ensureAccessTokenInteractive,
   getAccessToken,
+  getCachedAuthSnapshot,
   googleSignIn,
   initAuth,
   logoutGoogle,
@@ -111,10 +112,11 @@ export function CalendarView({
   onCreateTask,
   onStartFocus,
 }: CalendarViewProps) {
-  const [needsAuth, setNeedsAuth] = useState(true);
+  const initialAuth = getCachedAuthSnapshot();
+  const [needsAuth, setNeedsAuth] = useState(!initialAuth);
   const [needsScopeConsent, setNeedsScopeConsent] = useState(false);
-  const [hasLiveToken, setHasLiveToken] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [hasLiveToken, setHasLiveToken] = useState(Boolean(initialAuth));
+  const [user, setUser] = useState<User | null>(initialAuth?.user ?? null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -239,8 +241,10 @@ export function CalendarView({
         setAuthError(null);
       } catch (err) {
         if (err instanceof CalendarAuthError) {
-          clearCachedToken();
-          setHasLiveToken(false);
+          if (err.isTokenExpired) {
+            clearCachedToken();
+            setHasLiveToken(false);
+          }
           setNeedsAuth(true);
           setNeedsScopeConsent(err.needsConsent);
           setAuthError(err.message);
@@ -339,8 +343,10 @@ export function CalendarView({
       setPendingConfirmation(null);
     } catch (err) {
       if (err instanceof CalendarAuthError) {
-        clearCachedToken();
-        setHasLiveToken(false);
+        if (err.isTokenExpired) {
+          clearCachedToken();
+          setHasLiveToken(false);
+        }
         setNeedsAuth(true);
         setNeedsScopeConsent(err.needsConsent);
         setAuthError(err.message);
@@ -1036,7 +1042,7 @@ export function CalendarView({
                     <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                       {formatDayHeading(ymd, todayYmd)}
                     </h4>
-                    <span className="text-xs font-mono tabular-nums text-slate-400">
+                    <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
                       {ymd}
                     </span>
                   </div>

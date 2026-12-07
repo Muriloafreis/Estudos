@@ -1,10 +1,11 @@
 import { createSeedState } from '../data/seedData';
 import type { CustomOfficialDocEntry, StudyState } from '../types/study';
 
-export const CURRENT_STUDY_SCHEMA_VERSION = 3;
+export const CURRENT_STUDY_SCHEMA_VERSION = 4;
 export const PRE_MIGRATION_SNAPSHOT_KEY = 'caderno_study_snapshot_pre_v1';
 export const PRE_V2_MIGRATION_SNAPSHOT_KEY = 'caderno_study_snapshot_pre_v2';
 export const PRE_V3_MIGRATION_SNAPSHOT_KEY = 'caderno_study_snapshot_pre_v3';
+export const PRE_V4_MIGRATION_SNAPSHOT_KEY = 'caderno_study_snapshot_pre_v4';
 export const LOCAL_BACKUP_SNAPSHOTS_KEY = 'caderno_local_backup_snapshots_v1';
 export const STORAGE_QUOTA_ERROR_EVENT = 'caderno-storage-quota-error';
 export const STORAGE_QUOTA_COMPACTED_EVENT = 'caderno-storage-quota-compacted';
@@ -243,7 +244,8 @@ export function getStorageFootprintSummary(
     measure(LOCAL_BACKUP_SNAPSHOTS_KEY) +
     measure(PRE_MIGRATION_SNAPSHOT_KEY) +
     measure(PRE_V2_MIGRATION_SNAPSHOT_KEY) +
-    measure(PRE_V3_MIGRATION_SNAPSHOT_KEY);
+    measure(PRE_V3_MIGRATION_SNAPSHOT_KEY) +
+    measure(PRE_V4_MIGRATION_SNAPSHOT_KEY);
 
   return {
     coreBytes,
@@ -447,6 +449,11 @@ export function migrateStudyState(
           storage.setItem(PRE_V3_MIGRATION_SNAPSHOT_KEY, snapshotBody);
           snapshotSaved = true;
         }
+      } else if (existingVersion === 3) {
+        if (!storage.getItem(PRE_V4_MIGRATION_SNAPSHOT_KEY)) {
+          storage.setItem(PRE_V4_MIGRATION_SNAPSHOT_KEY, snapshotBody);
+          snapshotSaved = true;
+        }
       }
     } catch {
       // Snapshot best-effort; never block load if storage is tight
@@ -542,7 +549,41 @@ export function migrateStudyState(
     mockExamAttempts,
     researchCache: parsed.researchCache ?? null,
     customOfficialDocs: normalizedCustomDocs,
-    inactivityConfig: parsed.inactivityConfig ?? undefined,
+    inactivityConfig: parsed.inactivityConfig
+      ? (() => {
+          const clampHour = (v: unknown, fallback: number) =>
+            typeof v === 'number' && Number.isFinite(v)
+              ? Math.max(0, Math.min(23, Math.trunc(v)))
+              : fallback;
+          const shiftStartHour = clampHour(parsed.inactivityConfig.shiftStartHour, 19);
+          const shiftEndHour = clampHour(parsed.inactivityConfig.shiftEndHour, 7);
+          return {
+            ...parsed.inactivityConfig,
+            shiftStartHour,
+            shiftEndHour,
+            inactivityAlertsEnabled: parsed.inactivityConfig.inactivityAlertsEnabled !== false,
+            emailOptIn: parsed.inactivityConfig.emailOptIn === true,
+            restStartHour: clampHour(parsed.inactivityConfig.restStartHour, shiftEndHour),
+            restEndHour: clampHour(parsed.inactivityConfig.restEndHour, 14),
+            energyStudyStartHour: clampHour(parsed.inactivityConfig.energyStudyStartHour, 8),
+            energyStudyEndHour: clampHour(parsed.inactivityConfig.energyStudyEndHour, 22),
+            restDaysOfWeek: Array.isArray(parsed.inactivityConfig.restDaysOfWeek)
+              ? parsed.inactivityConfig.restDaysOfWeek
+              : [],
+            manualRestDates: Array.isArray(parsed.inactivityConfig.manualRestDates)
+              ? parsed.inactivityConfig.manualRestDates
+              : [],
+            streakFreezeDates: Array.isArray(parsed.inactivityConfig.streakFreezeDates)
+              ? parsed.inactivityConfig.streakFreezeDates
+              : [],
+            streakFreezesAvailable:
+              typeof parsed.inactivityConfig.streakFreezesAvailable === 'number' &&
+              Number.isFinite(parsed.inactivityConfig.streakFreezesAvailable)
+                ? Math.max(0, Math.min(5, Math.trunc(parsed.inactivityConfig.streakFreezesAvailable)))
+                : 2,
+          };
+        })()
+      : undefined,
     settings: {
       ...seed.settings,
       ...parsed.settings,

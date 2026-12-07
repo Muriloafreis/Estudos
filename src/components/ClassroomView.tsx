@@ -27,9 +27,11 @@ import {
   clearCachedToken,
   ensureAccessTokenInteractive,
   getAccessToken,
+  getCachedAuthSnapshot,
   googleSignIn,
   initAuth,
   logoutGoogle,
+  subscribeTokenChange,
 } from '../utils/googleAuth';
 import {
   ClassroomAnnouncement,
@@ -120,10 +122,11 @@ export function ClassroomView({
   onStartFocus,
   onSyncCoursesToSubjects,
 }: ClassroomViewProps) {
-  const [needsAuth, setNeedsAuth] = useState(true);
+  const initialAuth = getCachedAuthSnapshot();
+  const [needsAuth, setNeedsAuth] = useState(!initialAuth);
   const [needsScopeConsent, setNeedsScopeConsent] = useState(false);
-  const [hasLiveToken, setHasLiveToken] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [hasLiveToken, setHasLiveToken] = useState(Boolean(initialAuth));
+  const [user, setUser] = useState<User | null>(initialAuth?.user ?? null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -220,8 +223,10 @@ export function ClassroomView({
         setStudents(roster.students);
       } catch (err) {
         if (err instanceof ClassroomAuthError) {
-          clearCachedToken();
-          setHasLiveToken(false);
+          if (err.isTokenExpired) {
+            clearCachedToken();
+            setHasLiveToken(false);
+          }
           setNeedsAuth(true);
           setNeedsScopeConsent(err.needsConsent);
           setAuthError(err.message);
@@ -266,8 +271,10 @@ export function ClassroomView({
         }
       } catch (err) {
         if (err instanceof ClassroomAuthError) {
-          clearCachedToken();
-          setHasLiveToken(false);
+          if (err.isTokenExpired) {
+            clearCachedToken();
+            setHasLiveToken(false);
+          }
           setNeedsAuth(true);
           setNeedsScopeConsent(err.needsConsent);
           setAuthError(err.message);
@@ -299,7 +306,23 @@ export function ClassroomView({
         setNeedsAuth(true);
       }
     );
-    return () => unsubscribe();
+
+    const unsubscribeToken = subscribeTokenChange((token, currentUser) => {
+      setUser(currentUser);
+      if (token) {
+        setHasLiveToken(true);
+        setNeedsAuth(false);
+        void loadCourses(token);
+      } else {
+        setHasLiveToken(false);
+        setNeedsAuth(true);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+      unsubscribeToken();
+    };
   }, [loadCourses]);
 
   useEffect(() => {
@@ -420,8 +443,10 @@ export function ClassroomView({
       setPendingConfirmation(null);
     } catch (err) {
       if (err instanceof ClassroomAuthError) {
-        clearCachedToken();
-        setHasLiveToken(false);
+        if (err.isTokenExpired) {
+          clearCachedToken();
+          setHasLiveToken(false);
+        }
         setNeedsAuth(true);
         setNeedsScopeConsent(err.needsConsent);
         setAuthError(err.message);

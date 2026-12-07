@@ -1,4 +1,4 @@
-import { AlertTriangle, Cloud, CloudOff, Loader2, Menu, Play, X } from 'lucide-react';
+import { AlertTriangle, Cloud, CloudOff, Loader2, Menu, Play, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AchievementUnlockToast } from './components/AchievementUnlockToast';
 import { CadernoView } from './components/CadernoView';
@@ -7,6 +7,7 @@ import { ClassroomView } from './components/ClassroomView';
 import { DriveMaterialsView } from './components/DriveMaterialsView';
 import { FlashcardsView } from './components/FlashcardsView';
 import { GamificationView } from './components/GamificationView';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { InactivityAlertModal, InactivityModalMode } from './components/InactivityAlertModal';
 import { MockExamView } from './components/MockExamView';
 import { NotesView } from './components/NotesView';
@@ -30,17 +31,33 @@ import {
   computeInactivityStatus,
   getDefaultInactivityConfig,
   InactivityAlertConfig,
+  normalizeInactivityConfig,
 } from './utils/gamification';
 import {
   clearCachedToken,
   ensureAccessTokenInteractive,
   getAccessToken,
+  getCachedAuthSnapshot,
+  getCurrentGoogleUser,
   googleSignIn,
   initAuth,
   subscribeTokenChange,
+  wasGoogleExplicitlyLoggedOut,
 } from './utils/googleAuth';
+import {
+  createDriveReconnectController,
+  DRIVE_RECONNECT_DELAY_MS,
+  type DriveReconnectController,
+  isPopupBlockedOrCancelledError,
+  shouldScheduleDriveReconnect,
+} from './utils/driveReconnect';
 import { CalendarAuthError, createCalendarEvent } from './utils/googleCalendar';
 import { DriveAuthError, DriveFile } from './utils/googleDrive';
+import {
+  DriveMaterialsAutoSyncResult,
+  mergeGeneratedSubjectsIntoState,
+  syncDriveMaterialsAndGeneratePlans,
+} from './utils/driveMaterialsAutoSync';
 import {
   applyTutorCachesFromBackup,
   buildCloudBackupPayload,
@@ -102,12 +119,7 @@ function loadInitialInactivityConfig(): InactivityAlertConfig {
     const raw = localStorage.getItem(INACTIVITY_CONFIG_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<InactivityAlertConfig>;
-      return {
-        ...defaults,
-        ...parsed,
-        shiftStartHour: 19,
-        shiftEndHour: 7,
-      };
+      return normalizeInactivityConfig(parsed);
     }
   } catch {
     // Ignore storage errors
@@ -158,8 +170,8 @@ function loadInitialTutorTarget(): TutorTargetConfig {
 
 const SECTION_META: Record<NavSection, { title: string; subtitle: string }> = {
   overview: {
-    title: 'Visão Geral',
-    subtitle: 'Resumo diário de revisões, metas e ritmo semanal',
+    title: 'Hoje',
+    subtitle: 'Ação principal do dia, meta de 90 min, revisões e próximo evento',
   },
   tutor: {
     title: 'Professor Particular',
@@ -265,6 +277,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [quickReviewDeckId, setQuickReviewDeckId] = useState<string | null>(null);
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(state.notes[0]?.id ?? null);
   const [calendarPrefill, setCalendarPrefill] = useState<CalendarSchedulePrefill | null>(null);
@@ -294,7 +307,9 @@ export default function App() {
   const [inactivityModalMode, setInactivityModalMode] = useState<InactivityModalMode>(null);
   const [isSendingInactivityAlert, setIsSendingInactivityAlert] = useState(false);
   const [inactivityModalError, setInactivityModalError] = useState<string | null>(null);
-  const [hasLiveGoogleToken, setHasLiveGoogleToken] = useState(false);
+  const [hasLiveGoogleToken, setHasLiveGoogleToken] = useState(
+    () => Boolean(getCachedAuthSnapshot())
+  );
   const [clockTick, setClockTick] = useState(() => Date.now());
 
   // Google Drive cloud backup & sync state
@@ -305,6 +320,7 @@ export default function App() {
   );
   const [cloudBackupFileId, setCloudBackupFileId] = useState<string | null>(null);
   const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudReconnectSeconds, setCloudReconnectSeconds] = useState<number | null>(null);
   const [syncConflict, setSyncConflict] = useState<SyncConflictState | null>(null);
   const [conflictModalOpen, setConflictModalOpen] = useState(false);
   const [isResolvingConflict, setIsResolvingConflict] = useState(false);
@@ -318,6 +334,8 @@ export default function App() {
   inactivityConfigRef.current = inactivityConfig;
   const importStateRef = useRef(importState);
   importStateRef.current = importState;
+  const applyGeneratedSubjectsRef = useRef(applyGeneratedSubjects);
+  applyGeneratedSubjectsRef.current = applyGeneratedSubjects;
   const seenUnlockedIdsRef = useRef<Set<string> | null>(null);
   if (seenUnlockedIdsRef.current === null) {
     seenUnlockedIdsRef.current = loadSeenUnlockedAchievements(state, inactivityConfig);
@@ -327,9 +345,16 @@ export default function App() {
 
   const cloudFolderIdRef = useRef<string | null>(getSavedBackupFolder()?.id ?? null);
   const cloudBackupFileIdRef = useRef<string | null>(null);
+  const cloudStatusRef = useRef<CloudSyncStatus>('idle');
+  cloudStatusRef.current = cloudStatus;
+  const hadDriveSessionRef = useRef(false);
+  const blockedByBrowserPopupRef = useRef(false);
+  const reconnectControllerRef = useRef<DriveReconnectController | null>(null);
+  const performInitialDriveSyncRef = useRef<(token: string) => Promise<void>>(async () => undefined);
   const hasInitialCloudCheckRef = useRef(false);
   const isRestoringRef = useRef(false);
   const isSyncInFlightRef = useRef(false);
+  const syncInFlightPromiseRef = useRef<Promise<void> | null>(null);
   const pendingUploadAfterSyncRef = useRef(false);
   const debounceTimerRef = useRef<number | null>(null);
   const hasMountedRef = useRef(false);
@@ -338,6 +363,76 @@ export default function App() {
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
+
+  const autoSyncDriveMaterials = useCallback(
+    async (
+      token: string,
+      folder: { id: string; name: string },
+      options?: { notifyWhenNoChanges?: boolean }
+    ) => {
+      if (!token || !folder.id) return;
+      try {
+        const result = await syncDriveMaterialsAndGeneratePlans({
+          token,
+          rootFolder: folder,
+        });
+        if (result.plans.length > 0) {
+          const preview = mergeGeneratedSubjectsIntoState(stateRef.current, result.plans, 'merge');
+          const hasAdditions =
+            preview.addedSubjectsCount > 0 ||
+            preview.addedNotesCount > 0 ||
+            preview.addedCardsCount > 0 ||
+            preview.addedTasksCount > 0;
+          if (hasAdditions) {
+            applyGeneratedSubjectsRef.current(result.plans, 'merge');
+            const summaryParts: string[] = [];
+            if (preview.addedSubjectsCount > 0) {
+              summaryParts.push(
+                `${preview.addedSubjectsCount} ${preview.addedSubjectsCount === 1 ? 'matéria' : 'matérias'}`
+              );
+            }
+            if (preview.addedNotesCount > 0) {
+              summaryParts.push(
+                `${preview.addedNotesCount} ${preview.addedNotesCount === 1 ? 'anotação' : 'anotações'}`
+              );
+            }
+            if (preview.addedCardsCount > 0) {
+              summaryParts.push(`${preview.addedCardsCount} cards`);
+            }
+            if (preview.addedTasksCount > 0 && summaryParts.length === 0) {
+              summaryParts.push(`${preview.addedTasksCount} tarefas`);
+            }
+            showToast(
+              `Drive sincronizado automaticamente: ${summaryParts.join(', ')} adicionados.`
+            );
+          } else if (options?.notifyWhenNoChanges) {
+            showToast('Materiais do Google Drive sincronizados (matérias já atualizadas).');
+          }
+        }
+        window.dispatchEvent(
+          new CustomEvent<DriveMaterialsAutoSyncResult>('caderno-drive-materials-synced', {
+            detail: result,
+          })
+        );
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          clearCachedToken();
+          setCloudStatus('needs_auth');
+        }
+        window.dispatchEvent(
+          new CustomEvent('caderno-drive-materials-sync-error', {
+            detail: {
+              message:
+                err instanceof Error
+                  ? err.message
+                  : 'Erro ao sincronizar materiais do Google Drive.',
+            },
+          })
+        );
+      }
+    },
+    [showToast]
+  );
 
   const applyDriveRestore = useCallback(
     (payload: CloudBackupPayload, remoteModifiedTime?: string) => {
@@ -363,7 +458,7 @@ export default function App() {
         setTutorTarget(payload.tutorTarget);
       }
       if (payload.inactivityConfig && typeof payload.inactivityConfig === 'object') {
-        setInactivityConfig(payload.inactivityConfig);
+        setInactivityConfig(normalizeInactivityConfig(payload.inactivityConfig));
       }
       applyTutorCachesFromBackup(payload);
       const remoteMs = Date.parse(payload.updatedAt || remoteModifiedTime || '') || Date.now();
@@ -500,144 +595,322 @@ export default function App() {
 
   const performInitialDriveSync = useCallback(
     async (token: string) => {
+      if (syncInFlightPromiseRef.current) {
+        await syncInFlightPromiseRef.current;
+        return;
+      }
       if (isSyncInFlightRef.current) return;
-      isSyncInFlightRef.current = true;
-      setCloudStatus('restoring');
-      setCloudError(null);
 
-      let shouldUploadAfterCheck = false;
+      const runSync = (async () => {
+        isSyncInFlightRef.current = true;
+        setCloudStatus('restoring');
+        setCloudError(null);
 
-      try {
-        const folder = await resolveBackupRootFolder(token);
-        cloudFolderIdRef.current = folder.id;
-        setCloudFolderName(folder.name);
+        let shouldUploadAfterCheck = false;
+        let syncedFolderForMaterials: { id: string; name: string } | null = null;
+        let hasConflict = false;
 
-        const existingFile = await findDriveBackupFile(token, folder.id);
-        if (existingFile) {
-          cloudBackupFileIdRef.current = existingFile.id;
-          setCloudBackupFileId(existingFile.id);
+        try {
+          const folder = await resolveBackupRootFolder(token);
+          cloudFolderIdRef.current = folder.id;
+          setCloudFolderName(folder.name);
+          syncedFolderForMaterials = { id: folder.id, name: folder.name };
 
-          const remotePayload = await downloadDriveBackup(token, existingFile.id);
-          const localState = stateRef.current;
-          const localUpdatedMs = readLocalUpdatedAtMs();
-          const remoteUpdatedMs =
-            Date.parse(remotePayload.updatedAt || existingFile.modifiedTime || '') || 0;
-          const localPayload = buildCloudBackupPayload(
-            localState,
-            tutorTargetRef.current,
-            new Date(localUpdatedMs || Date.now()).toISOString(),
-            inactivityConfigRef.current
-          );
+          const existingFile = await findDriveBackupFile(token, folder.id);
+          if (existingFile) {
+            cloudBackupFileIdRef.current = existingFile.id;
+            setCloudBackupFileId(existingFile.id);
 
-          const decision = detectBackupDivergence({
-            localPayload,
-            remotePayload,
-            lastSyncedChecksum: readLastSyncedChecksum(),
-            localUpdatedMs,
-            remoteUpdatedMs,
-          });
+            const remotePayload = await downloadDriveBackup(token, existingFile.id);
+            const localState = stateRef.current;
+            const localUpdatedMs = readLocalUpdatedAtMs();
+            const remoteUpdatedMs =
+              Date.parse(remotePayload.updatedAt || existingFile.modifiedTime || '') || 0;
+            const localPayload = buildCloudBackupPayload(
+              localState,
+              tutorTargetRef.current,
+              new Date(localUpdatedMs || Date.now()).toISOString(),
+              inactivityConfigRef.current
+            );
 
-          if (decision === 'auto_restore_remote') {
-            if (!isLocalStateEmptyForRestore(localState)) {
-              saveLocalBackupSnapshot(
-                localPayload,
-                'pre_restore',
-                'Snapshot automático antes de restaurar do Google Drive'
-              );
-            }
-            applyDriveRestore(remotePayload, existingFile.modifiedTime);
-            hasInitialCloudCheckRef.current = true;
-            setSyncConflict(null);
-            setConflictModalOpen(false);
-            setCloudStatus('synced');
-            showToast('Aulas, anotações, flashcards e tarefas restaurados do Google Drive.');
-          } else if (decision === 'auto_upload_local') {
-            hasInitialCloudCheckRef.current = true;
-            setSyncConflict(null);
-            setConflictModalOpen(false);
-            shouldUploadAfterCheck = true;
-          } else if (decision === 'conflict') {
-            const mergePreview = mergeCloudBackupsLww(localPayload, remotePayload);
-            hasInitialCloudCheckRef.current = false;
-            setSyncConflict({
+            const decision = detectBackupDivergence({
               localPayload,
               remotePayload,
-              remoteFileId: existingFile.id,
-              remoteModifiedTime: existingFile.modifiedTime,
-              mergePreview,
-              detectedAt: new Date().toISOString(),
+              lastSyncedChecksum: readLastSyncedChecksum(),
+              localUpdatedMs,
+              remoteUpdatedMs,
             });
-            setConflictResolveError(null);
-            setConflictModalOpen(true);
-            setCloudStatus('conflict');
+
+            if (decision === 'auto_restore_remote') {
+              if (!isLocalStateEmptyForRestore(localState)) {
+                saveLocalBackupSnapshot(
+                  localPayload,
+                  'pre_restore',
+                  'Snapshot automático antes de restaurar do Google Drive'
+                );
+              }
+              applyDriveRestore(remotePayload, existingFile.modifiedTime);
+              hasInitialCloudCheckRef.current = true;
+              setSyncConflict(null);
+              setConflictModalOpen(false);
+              setCloudStatus('synced');
+              showToast('Aulas, anotações, flashcards e tarefas restaurados do Google Drive.');
+            } else if (decision === 'auto_upload_local') {
+              hasInitialCloudCheckRef.current = true;
+              setSyncConflict(null);
+              setConflictModalOpen(false);
+              shouldUploadAfterCheck = true;
+            } else if (decision === 'conflict') {
+              hasConflict = true;
+              const mergePreview = mergeCloudBackupsLww(localPayload, remotePayload);
+              hasInitialCloudCheckRef.current = false;
+              setSyncConflict({
+                localPayload,
+                remotePayload,
+                remoteFileId: existingFile.id,
+                remoteModifiedTime: existingFile.modifiedTime,
+                mergePreview,
+                detectedAt: new Date().toISOString(),
+              });
+              setConflictResolveError(null);
+              setConflictModalOpen(true);
+              setCloudStatus('conflict');
+            } else {
+              hasInitialCloudCheckRef.current = true;
+              setSyncConflict(null);
+              setConflictModalOpen(false);
+              writeLastSyncedChecksum(remotePayload.checksum ?? localPayload.checksum);
+              setCloudLastSyncedAt(
+                remotePayload.updatedAt || existingFile.modifiedTime || new Date().toISOString()
+              );
+              setCloudStatus('synced');
+            }
           } else {
+            cloudBackupFileIdRef.current = null;
+            setCloudBackupFileId(null);
             hasInitialCloudCheckRef.current = true;
             setSyncConflict(null);
             setConflictModalOpen(false);
-            writeLastSyncedChecksum(remotePayload.checksum ?? localPayload.checksum);
-            setCloudLastSyncedAt(
-              remotePayload.updatedAt || existingFile.modifiedTime || new Date().toISOString()
-            );
-            setCloudStatus('synced');
-          }
-        } else {
-          cloudBackupFileIdRef.current = null;
-          setCloudBackupFileId(null);
-          hasInitialCloudCheckRef.current = true;
-          setSyncConflict(null);
-          setConflictModalOpen(false);
 
-          if (
-            countStudyRecords(stateRef.current) > 0 ||
-            hasLessonsOrNotes(stateRef.current)
-          ) {
-            shouldUploadAfterCheck = true;
+            if (
+              countStudyRecords(stateRef.current) > 0 ||
+              hasLessonsOrNotes(stateRef.current)
+            ) {
+              shouldUploadAfterCheck = true;
+            } else {
+              setCloudStatus('synced');
+            }
+          }
+        } catch (err) {
+          if (err instanceof DriveAuthError) {
+            clearCachedToken();
+            setCloudStatus('needs_auth');
+            setCloudError('Reconecte sua conta Google para habilitar o backup em nuvem.');
           } else {
-            setCloudStatus('synced');
+            setCloudStatus('error');
+            setCloudError(
+              err instanceof Error ? err.message : 'Erro ao verificar backup no Google Drive.'
+            );
           }
+        } finally {
+          isSyncInFlightRef.current = false;
         }
-      } catch (err) {
-        if (err instanceof DriveAuthError) {
-          clearCachedToken();
-          setCloudStatus('needs_auth');
-          setCloudError('Reconecte sua conta Google para habilitar o backup em nuvem.');
-        } else {
-          setCloudStatus('error');
-          setCloudError(
-            err instanceof Error ? err.message : 'Erro ao verificar backup no Google Drive.'
-          );
-        }
-      } finally {
-        isSyncInFlightRef.current = false;
-      }
 
-      if (shouldUploadAfterCheck) {
-        await uploadBackupNow(token).catch(() => undefined);
+        if (shouldUploadAfterCheck) {
+          await uploadBackupNow(token).catch(() => undefined);
+        }
+
+        if (syncedFolderForMaterials && !hasConflict) {
+          void autoSyncDriveMaterials(token, syncedFolderForMaterials);
+        }
+      })();
+
+      syncInFlightPromiseRef.current = runSync;
+      try {
+        await runSync;
+      } finally {
+        if (syncInFlightPromiseRef.current === runSync) {
+          syncInFlightPromiseRef.current = null;
+        }
       }
     },
-    [applyDriveRestore, showToast, uploadBackupNow]
+    [applyDriveRestore, autoSyncDriveMaterials, showToast, uploadBackupNow]
   );
+
+  performInitialDriveSyncRef.current = performInitialDriveSync;
+
+  // Automatic 5-second reconnect & sync controller whenever Google Drive disconnects
+  useEffect(() => {
+    const controller = createDriveReconnectController({
+      delayMs: DRIVE_RECONNECT_DELAY_MS,
+      onCountdownChange: (seconds) => {
+        setCloudReconnectSeconds(seconds);
+      },
+      onBlockedNeedsUser: () => {
+        blockedByBrowserPopupRef.current = true;
+        setCloudError(
+          'Google Drive desconectado. Clique em "Conectar Drive" para autorizar a sincronização.'
+        );
+      },
+      onAttemptSync: async () => {
+        if (wasGoogleExplicitlyLoggedOut()) {
+          return 'synced';
+        }
+
+        const liveToken = await getAccessToken();
+        if (liveToken) {
+          await performInitialDriveSyncRef.current(liveToken);
+          const status = cloudStatusRef.current;
+          return status === 'synced' || status === 'conflict' ? 'synced' : 'retryable_error';
+        }
+
+        const hasKnownUser = Boolean(getCurrentGoogleUser()) || hadDriveSessionRef.current;
+        if (!hasKnownUser) {
+          return 'blocked_needs_user';
+        }
+
+        try {
+          const authRes = await googleSignIn();
+          if (!authRes?.accessToken) {
+            return 'blocked_needs_user';
+          }
+          blockedByBrowserPopupRef.current = false;
+          await performInitialDriveSyncRef.current(authRes.accessToken);
+          const status = cloudStatusRef.current;
+          return status === 'synced' || status === 'conflict' ? 'synced' : 'retryable_error';
+        } catch (err) {
+          if (isPopupBlockedOrCancelledError(err)) {
+            return 'blocked_needs_user';
+          }
+          return 'retryable_error';
+        }
+      },
+    });
+
+    reconnectControllerRef.current = controller;
+
+    const handleOnline = () => {
+      blockedByBrowserPopupRef.current = false;
+      if (
+        shouldScheduleDriveReconnect({
+          nextStatus: cloudStatusRef.current,
+          explicitLogout: wasGoogleExplicitlyLoggedOut(),
+          hasKnownSession: hadDriveSessionRef.current,
+          blockedByBrowser: false,
+        })
+      ) {
+        controller.notifyDisconnected({ resetFailureCounter: true });
+      }
+    };
+
+    const handleOffline = () => {
+      if (hadDriveSessionRef.current && !wasGoogleExplicitlyLoggedOut()) {
+        setCloudStatus('error');
+        setCloudError('Conexão com a internet perdida. Nova tentativa em 5 segundos.');
+      }
+    };
+
+    const handleWindowResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!hadDriveSessionRef.current || wasGoogleExplicitlyLoggedOut()) return;
+      if (getCachedAuthSnapshot()) return;
+
+      void getAccessToken().then((token) => {
+        if (
+          !token &&
+          shouldScheduleDriveReconnect({
+            nextStatus: cloudStatusRef.current,
+            explicitLogout: wasGoogleExplicitlyLoggedOut(),
+            hasKnownSession: hadDriveSessionRef.current,
+            blockedByBrowser: blockedByBrowserPopupRef.current,
+          })
+        ) {
+          controller.notifyDisconnected();
+        }
+      });
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleWindowResume);
+    document.addEventListener('visibilitychange', handleWindowResume);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleWindowResume);
+      document.removeEventListener('visibilitychange', handleWindowResume);
+      controller.cancel();
+      reconnectControllerRef.current = null;
+    };
+  }, []);
+
+  // Schedule 5-second sync whenever cloudStatus enters disconnected/error state unexpectedly
+  useEffect(() => {
+    const controller = reconnectControllerRef.current;
+    if (!controller) return;
+
+    if (cloudStatus === 'synced' || cloudStatus === 'conflict') {
+      hadDriveSessionRef.current = true;
+      blockedByBrowserPopupRef.current = false;
+      controller.notifyConnected();
+      return;
+    }
+
+    if (
+      shouldScheduleDriveReconnect({
+        nextStatus: cloudStatus,
+        explicitLogout: wasGoogleExplicitlyLoggedOut(),
+        hasKnownSession: hadDriveSessionRef.current,
+        blockedByBrowser: blockedByBrowserPopupRef.current,
+      })
+    ) {
+      controller.notifyDisconnected();
+    }
+  }, [cloudStatus]);
 
   // Listen to Firebase/Google Auth state & in-memory token updates across views
   useEffect(() => {
     const unsubAuth = initAuth(
       (_user, token) => {
+        hadDriveSessionRef.current = true;
+        blockedByBrowserPopupRef.current = false;
         setHasLiveGoogleToken(true);
+        reconnectControllerRef.current?.notifyConnected();
         void performInitialDriveSync(token);
       },
-      () => {
+      (user) => {
         setHasLiveGoogleToken(false);
         hasInitialCloudCheckRef.current = false;
+        if (user) {
+          hadDriveSessionRef.current = true;
+        } else if (wasGoogleExplicitlyLoggedOut()) {
+          hadDriveSessionRef.current = false;
+          blockedByBrowserPopupRef.current = false;
+          reconnectControllerRef.current?.notifyConnected();
+        }
         setCloudStatus('needs_auth');
       }
     );
 
-    const unsubToken = subscribeTokenChange((token) => {
+    const unsubToken = subscribeTokenChange((token, user) => {
       setHasLiveGoogleToken(Boolean(token));
       if (token) {
-        void performInitialDriveSync(token);
+        hadDriveSessionRef.current = true;
+        blockedByBrowserPopupRef.current = false;
+        reconnectControllerRef.current?.notifyConnected();
+        if (!hasInitialCloudCheckRef.current || cloudStatusRef.current !== 'synced') {
+          void performInitialDriveSync(token);
+        }
       } else {
         hasInitialCloudCheckRef.current = false;
+        if (!user && wasGoogleExplicitlyLoggedOut()) {
+          hadDriveSessionRef.current = false;
+          blockedByBrowserPopupRef.current = false;
+          reconnectControllerRef.current?.notifyConnected();
+        } else if (user || hadDriveSessionRef.current) {
+          hadDriveSessionRef.current = true;
+        }
         setCloudStatus('needs_auth');
       }
     });
@@ -645,6 +918,7 @@ export default function App() {
     void getAccessToken().then((token) => {
       setHasLiveGoogleToken(Boolean(token));
       if (token && !hasInitialCloudCheckRef.current) {
+        hadDriveSessionRef.current = true;
         void performInitialDriveSync(token);
       }
     });
@@ -725,10 +999,13 @@ export default function App() {
   }, []);
 
   const handleConnectCloudDrive = async () => {
+    blockedByBrowserPopupRef.current = false;
     const authRes = await googleSignIn();
     if (!authRes) {
       throw new Error('Login cancelado.');
     }
+    hadDriveSessionRef.current = true;
+    reconnectControllerRef.current?.notifyConnected();
     await performInitialDriveSync(authRes.accessToken);
   };
 
@@ -755,6 +1032,12 @@ export default function App() {
     writeLocalUpdatedAtMs(Date.now());
     await uploadBackupNow(authRes.accessToken, { forceSnapshot: true });
     showToast('Backup completo e snapshot versionado salvos no Google Drive.');
+    if (cloudFolderIdRef.current) {
+      void autoSyncDriveMaterials(authRes.accessToken, {
+        id: cloudFolderIdRef.current,
+        name: cloudFolderName || 'estudos',
+      });
+    }
   };
 
   const handlePreviewRestoreFromDrive = async (): Promise<CloudBackupPayload | null> => {
@@ -1254,6 +1537,54 @@ export default function App() {
     setIsRunning(true);
     setActiveSection('pomodoro');
   };
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setGlobalSearchOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setGlobalSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, []);
+
+  const handleConnectGoogleFromToday = useCallback(async () => {
+    const authRes = await ensureAccessTokenInteractive();
+    if (!authRes) {
+      throw new Error('Conexão com a conta Google cancelada.');
+    }
+    setHasLiveGoogleToken(true);
+  }, []);
+
+  const handlePracticeWeakPointFromToday = useCallback(
+    (topic: string, subjectId?: string) => {
+      setTutorPromptRequest({
+        id: `today-weak-${Date.now().toString(36)}`,
+        prompt: topic
+          ? `Quero reforçar este ponto fraco agora com explicação objetiva e 2 questões situacionais comentadas: ${topic}`
+          : 'Quero praticar meu ponto fraco prioritário com diagnóstico e questões guiadas.',
+        subjectId,
+      });
+      setActiveSection('tutor');
+    },
+    []
+  );
+
   const targetLabel = getTargetSummaryLabel(tutorTarget);
   const currentMeta =
     activeSection === 'tutor'
@@ -1275,6 +1606,12 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:px-4 focus:py-2 focus:rounded-lg focus:bg-blue-600 focus:text-white focus:text-xs focus:font-semibold focus:shadow-lg"
+      >
+        Ir para o conteúdo principal
+      </a>
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
@@ -1313,13 +1650,25 @@ export default function App() {
                 <h1 className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100 truncate">
                   {currentMeta.title}
                 </h1>
-                <p className="hidden sm:block text-xs text-slate-500 dark:text-slate-400 truncate">
+                <p className="hidden sm:block text-xs text-slate-600 dark:text-slate-400 truncate">
                   {currentMeta.subtitle}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                aria-label="Abrir busca global (Ctrl+K)"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden md:inline">Buscar</span>
+                <kbd className="hidden lg:inline font-mono text-[10px] text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700 rounded px-1">
+                  Ctrl+K
+                </kbd>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1334,10 +1683,12 @@ export default function App() {
                 title={
                   cloudStatus === 'conflict'
                     ? 'Conflito de sincronização detectado. Clique para escolher ou mesclar alterações.'
-                    : cloudError ||
-                      (cloudLastSyncedAt
-                        ? `Última sincronização: ${new Date(cloudLastSyncedAt).toLocaleString('pt-BR')}`
-                        : 'Gerenciar backup e sincronização com Google Drive')
+                    : cloudReconnectSeconds !== null
+                      ? `Google Drive desconectado. Tentando sincronizar automaticamente em ${cloudReconnectSeconds}s.`
+                      : cloudError ||
+                        (cloudLastSyncedAt
+                          ? `Última sincronização: ${new Date(cloudLastSyncedAt).toLocaleString('pt-BR')}`
+                          : 'Gerenciar backup e sincronização com Google Drive')
                 }
                 className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                   cloudStatus === 'synced'
@@ -1365,8 +1716,14 @@ export default function App() {
                   {cloudStatus === 'conflict' && 'Nuvem: Conflito — resolver'}
                   {cloudStatus === 'syncing' && 'Sincronizando...'}
                   {cloudStatus === 'restoring' && 'Restaurando do Drive...'}
-                  {cloudStatus === 'needs_auth' && 'Nuvem: Conectar Drive'}
-                  {cloudStatus === 'error' && 'Nuvem: Erro ao sincronizar'}
+                  {cloudStatus === 'needs_auth' &&
+                    (cloudReconnectSeconds !== null
+                      ? `Nuvem: Reconectando em ${cloudReconnectSeconds}s...`
+                      : 'Nuvem: Conectar Drive')}
+                  {cloudStatus === 'error' &&
+                    (cloudReconnectSeconds !== null
+                      ? `Nuvem: Tentando sincronizar em ${cloudReconnectSeconds}s...`
+                      : 'Nuvem: Erro ao sincronizar')}
                   {cloudStatus === 'idle' && 'Nuvem: Conectar Drive'}
                 </span>
                 <span className="sm:hidden">
@@ -1374,8 +1731,10 @@ export default function App() {
                   {cloudStatus === 'conflict' && 'Conflito'}
                   {cloudStatus === 'syncing' && 'Sincronizando...'}
                   {cloudStatus === 'restoring' && 'Restaurando...'}
-                  {(cloudStatus === 'needs_auth' || cloudStatus === 'idle') && 'Conectar Drive'}
-                  {cloudStatus === 'error' && 'Erro Drive'}
+                  {(cloudStatus === 'needs_auth' || cloudStatus === 'idle') &&
+                    (cloudReconnectSeconds !== null ? `Sync ${cloudReconnectSeconds}s` : 'Conectar Drive')}
+                  {cloudStatus === 'error' &&
+                    (cloudReconnectSeconds !== null ? `Sync ${cloudReconnectSeconds}s` : 'Erro Drive')}
                 </span>
               </button>
 
@@ -1402,7 +1761,7 @@ export default function App() {
         </header>
 
         {/* Main Workspace Viewport */}
-        <main className="flex-1 px-4 sm:px-8 py-6 sm:py-8">
+        <main id="main-content" tabIndex={-1} className="flex-1 px-4 sm:px-8 py-6 sm:py-8 focus:outline-none">
           <div className="max-w-6xl mx-auto">
             {storageNotice && !storageError && (
               <div
@@ -1457,9 +1816,25 @@ export default function App() {
             {activeSection === 'overview' && (
               <OverviewView
                 state={state}
+                hasLiveGoogleToken={hasLiveGoogleToken}
+                inactivityConfig={inactivityConfig}
+                inactivityStatus={inactivityStatus}
+                currentStreak={gamificationSummary.currentStreak}
+                streakProtectionReason={gamificationSummary.streakProtectionReason}
+                onConnectGoogle={handleConnectGoogleFromToday}
                 onNavigate={setActiveSection}
                 onStartQuickReview={handleStartQuickReview}
                 onToggleTask={toggleTask}
+                onFocusTask={handleFocusTask}
+                onPracticeWeakPoint={handlePracticeWeakPointFromToday}
+                onDisableInactivityAlert={() => {
+                  setInactivityConfig((prev) => ({
+                    ...prev,
+                    inactivityAlertsEnabled: false,
+                    enabled: false,
+                  }));
+                  showToast('Alerta de inatividade 24h desativado.');
+                }}
               />
             )}
 
@@ -1561,12 +1936,8 @@ export default function App() {
                 onImportToNote={handleImportDriveNote}
                 onCreateTaskFromFile={handleCreateTaskFromDrive}
                 onStartFocusOnFile={handleFocusDriveFile}
-                onApplyGeneratedSubjects={(plans, mode) => {
-                  applyGeneratedSubjects(plans, mode);
-                  showToast(
-                    `${plans.length} ${plans.length === 1 ? 'matéria criada' : 'matérias criadas'} a partir do Google Drive.`
-                  );
-                }}
+                onSyncDriveMaterials={autoSyncDriveMaterials}
+                cloudReconnectSeconds={cloudReconnectSeconds}
               />
             )}
 
@@ -1779,6 +2150,20 @@ export default function App() {
                 onUpdateNote={updateNote}
                 onDeleteNote={deleteNote}
                 onSaveReviewedFlashcards={saveReviewedFlashcardsBatch}
+                onDeepDiveInTutor={(note) => {
+                  const subjName =
+                    state.subjects.find((s) => s.id === note.subjectId)?.name ?? 'Matéria';
+                  const snippet = [note.cues, note.summary, note.content]
+                    .filter((v) => v && v.trim())
+                    .join('\n')
+                    .slice(0, 700);
+                  setTutorPromptRequest({
+                    id: `note-tutor-${Date.now().toString(36)}`,
+                    subjectId: note.subjectId,
+                    prompt: `Aprofunde comigo esta anotação Cornell de ${subjName} ("${note.title || 'Sem título'}") com 2 questões práticas e pontos de pegadinha:\n\n${snippet}`,
+                  });
+                  setActiveSection('tutor');
+                }}
                 onShowToast={showToast}
               />
             )}
@@ -1818,7 +2203,7 @@ export default function App() {
                 inactivityConfig={inactivityConfig}
                 inactivityStatus={inactivityStatus}
                 onUpdateInactivityConfig={(patch) =>
-                  setInactivityConfig((prev) => ({ ...prev, ...patch }))
+                  setInactivityConfig((prev) => normalizeInactivityConfig({ ...prev, ...patch }))
                 }
                 onRequestEnableAutoAlert={() => {
                   setInactivityModalError(null);
@@ -1826,7 +2211,7 @@ export default function App() {
                 }}
                 onDisableAutoAlert={() => {
                   setInactivityConfig((prev) => ({ ...prev, enabled: false }));
-                  showToast('Alertas automáticos de inatividade pausados.');
+                  showToast('Agendamento automático preventivo pausado.');
                 }}
                 onRequestDispatchAlertNow={() => {
                   setInactivityModalError(null);
@@ -1840,6 +2225,7 @@ export default function App() {
                 }}
                 onStartQuickFocus={handleStartQuickGoalFocus}
                 onStartQuickFlashcards={() => handleStartQuickReview('ALL_DUE')}
+                onShowToast={showToast}
                 googleConnected={hasLiveGoogleToken}
               />
             )}
@@ -1863,6 +2249,7 @@ export default function App() {
         cloudFolderName={cloudFolderName}
         cloudBackupExists={Boolean(cloudBackupFileId)}
         cloudError={cloudError}
+        cloudReconnectSeconds={cloudReconnectSeconds}
         onConnectCloudDrive={handleConnectCloudDrive}
         onManualBackupToDrive={handleManualBackupToDrive}
         onPreviewRestoreFromDrive={handlePreviewRestoreFromDrive}
@@ -1889,6 +2276,9 @@ export default function App() {
         status={inactivityStatus}
         isSubmitting={isSendingInactivityAlert}
         errorMessage={inactivityModalError}
+        onToggleEmailOptIn={(enabled) =>
+          setInactivityConfig((prev) => normalizeInactivityConfig({ ...prev, emailOptIn: enabled }))
+        }
         onConfirm={() => void handleConfirmInactivityModal()}
         onCancel={() => {
           if (!isSendingInactivityAlert) {
@@ -1902,6 +2292,33 @@ export default function App() {
         queue={achievementQueue}
         onDismissCurrent={() => setAchievementQueue((prev) => prev.slice(1))}
         onViewGamification={() => setActiveSection('gamification')}
+      />
+
+      <GlobalSearchModal
+        open={globalSearchOpen}
+        onClose={() => setGlobalSearchOpen(false)}
+        state={state}
+        onSelectSubject={(subjectId) => {
+          setSelectedSubjectId(subjectId);
+          const firstNote = state.notes.find((n) => n.subjectId === subjectId);
+          if (firstNote) {
+            setSelectedNoteId(firstNote.id);
+            setActiveSection('notes');
+          } else {
+            setActiveSection('planner');
+          }
+          const name = state.subjects.find((s) => s.id === subjectId)?.name ?? 'Matéria';
+          showToast(`Matéria "${name}" selecionada.`);
+        }}
+        onSelectNote={(noteId) => {
+          setSelectedNoteId(noteId);
+          setActiveSection('notes');
+        }}
+        onSelectDeck={(deckId) => {
+          setQuickReviewDeckId(deckId);
+          setActiveSection('flashcards');
+        }}
+        onOpenReferences={() => setActiveSection('references')}
       />
 
       {toastMessage && achievementQueue.length === 0 && (

@@ -44,7 +44,7 @@ export function Sidebar({
     icon: typeof LayoutDashboard;
     count?: number | string;
   }[] = [
-    { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard },
+    { id: 'overview', label: 'Hoje', icon: LayoutDashboard },
     { id: 'tutor', label: 'Professor Particular', icon: GraduationCap, count: activeWeakPointsCount > 0 ? activeWeakPointsCount : undefined },
     { id: 'simulado', label: 'Simulados', icon: ClipboardCheck, count: mockExamsCount > 0 ? mockExamsCount : undefined },
     { id: 'caderno', label: 'Caderno', icon: PenTool, count: uncopiedCadernoCount > 0 ? uncopiedCadernoCount : undefined },
@@ -100,17 +100,19 @@ export function Sidebar({
               <button
                 key={item.id}
                 type="button"
+                aria-current={isActive ? 'page' : undefined}
                 onClick={() => handleNavClick(item.id)}
                 className={`w-full flex items-center justify-between px-3 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                   isActive
                     ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
                 <span className="flex items-center gap-3 min-w-0">
                   <Icon
+                    aria-hidden="true"
                     className={`h-4 w-4 shrink-0 ${
-                      isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400 dark:text-slate-500'
+                      isActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   />
                   <span className="truncate">{item.label}</span>
@@ -119,8 +121,8 @@ export function Sidebar({
                   <span
                     className={`text-xs font-mono tabular-nums shrink-0 ${
                       item.id === 'pomodoro'
-                        ? 'text-blue-600 dark:text-blue-400 font-semibold'
-                        : 'text-slate-500 dark:text-slate-400'
+                        ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                        : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     {item.count}
@@ -132,7 +134,7 @@ export function Sidebar({
         </nav>
 
         <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
-          <div className="px-3 mb-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+          <div className="px-3 mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">
             Matérias ({subjects.length})
           </div>
           <ul className="space-y-1.5 px-3">
@@ -154,9 +156,9 @@ export function Sidebar({
         <button
           type="button"
           onClick={onToggleTheme}
-          className="w-full flex items-center gap-3 px-3 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition-colors whitespace-nowrap"
+          className="w-full flex items-center gap-3 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
-          {theme === 'dark' ? <Sun className="h-4 w-4 shrink-0" /> : <Moon className="h-4 w-4 shrink-0" />}
+          {theme === 'dark' ? <Sun className="h-4 w-4 shrink-0" aria-hidden="true" /> : <Moon className="h-4 w-4 shrink-0" aria-hidden="true" />}
           <span>{theme === 'dark' ? 'Tema Claro' : 'Tema Escuro'}</span>
         </button>
         <button
@@ -165,9 +167,9 @@ export function Sidebar({
             onOpenSettings();
             onCloseMobile();
           }}
-          className="w-full flex items-center gap-3 px-3 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition-colors whitespace-nowrap"
+          className="w-full flex items-center gap-3 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
         >
-          <Settings className="h-4 w-4 shrink-0" />
+          <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
           <span>Configurações</span>
         </button>
       </div>

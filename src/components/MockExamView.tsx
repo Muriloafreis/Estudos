@@ -41,12 +41,23 @@ import {
 } from '../utils/adaptiveStudy';
 import { apiFetch } from '../utils/apiClient';
 import {
+  type ParsedApiQuotaInfo,
+  parseApiRateLimitOrFallback,
+} from '../utils/apiErrorHandling';
+import {
   type FlashcardDraftItem,
   generateFlashcardDraftFromExamError,
 } from '../utils/cornellFlashcards';
+import {
+  type DriveQuestionReference,
+  toDriveQuestionRefPromptPayload,
+} from '../utils/driveQuestionRef';
+import { getDriveQuestionRefForExam } from '../utils/driveQuestionRefStorage';
 import { safeReadJsonResponse } from '../utils/safeJsonFetch';
 import { toSafeExternalUrl } from '../utils/urlSafety';
+import { ApiQuotaNotice } from './ApiQuotaNotice';
 import { FlashcardDraftReviewModal } from './FlashcardDraftReviewModal';
+import { SecurityBrainRefCard } from './SecurityBrainRefCard';
 
 interface MockExamViewProps {
   state: StudyState;
@@ -139,6 +150,8 @@ export function MockExamView({
   const [questionCount, setQuestionCount] = useState<number>(8);
   const [isGenerating, setIsGenerating] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadQuotaInfo, setLoadQuotaInfo] = useState<ParsedApiQuotaInfo | null>(null);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
   const [activeSession, setActiveSession] = useState<ActiveSessionState | null>(null);
   const [selectedReportAttempt, setSelectedReportAttempt] = useState<MockExamAttempt | null>(
     null
@@ -152,6 +165,19 @@ export function MockExamView({
   const [draftModalSubjectId, setDraftModalSubjectId] = useState<string>(
     state.subjects[0]?.id ?? ''
   );
+  const [sc200DriveRef, setSc200DriveRef] = useState<DriveQuestionReference | null>(() =>
+    getDriveQuestionRefForExam('SC-200')
+  );
+
+  useEffect(() => {
+    const syncRef = () => setSc200DriveRef(getDriveQuestionRefForExam('SC-200'));
+    window.addEventListener('caderno-drive-question-ref-updated', syncRef);
+    window.addEventListener('caderno-tutor-cache-updated', syncRef);
+    return () => {
+      window.removeEventListener('caderno-drive-question-ref-updated', syncRef);
+      window.removeEventListener('caderno-tutor-cache-updated', syncRef);
+    };
+  }, []);
 
   const blueprint = EXAM_BLUEPRINTS[selectedExam];
   const distributionPreview = useMemo(
@@ -191,9 +217,18 @@ export function MockExamView({
     }
   }, [activeSession?.remainingSeconds]);
 
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const id = window.setInterval(() => {
+      setCooldownSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldownSeconds]);
+
   const handleStartExam = async () => {
     setIsGenerating(true);
     setLoadError(null);
+    setLoadQuotaInfo(null);
     setSelectedReportAttempt(null);
 
     const targetSubj = resolveSubjectForExam(selectedExam);
@@ -219,6 +254,10 @@ export function MockExamView({
             .slice(0, 8)
             .map((w) => ({ topic: w.topic, evidence: w.evidence, severity: w.severity })),
           topicMasteryContext: state.topicMastery ?? [],
+          driveQuestionReference:
+            selectedExam === 'SC-200'
+              ? toDriveQuestionRefPromptPayload(sc200DriveRef, { maxItems: 12 })
+              : undefined,
         }),
       });
 
@@ -234,13 +273,21 @@ export function MockExamView({
         retryAfterSeconds?: number;
       }>(res, 'Não foi possível carregar as questões do simulado.');
 
+      const parsedQuota = parseApiRateLimitOrFallback({
+        status: res.status,
+        data: data as Record<string, unknown>,
+        defaultError: 'Erro ao iniciar simulado.',
+        defaultFallbackLabel: 'Questões geradas pelo banco local do blueprint oficial.',
+      });
+
       if (!res.ok) {
-        const waitText =
-          typeof data?.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0
-            ? ` Aguarde cerca de ${data.retryAfterSeconds}s antes de tentar novamente.`
-            : '';
-        throw new Error((data?.error || 'Erro ao iniciar simulado.') + waitText);
+        if (parsedQuota.retryAfterSeconds > 0) {
+          setCooldownSeconds(parsedQuota.retryAfterSeconds);
+        }
+        setLoadQuotaInfo(parsedQuota);
+        throw new Error(parsedQuota.message || 'Erro ao iniciar simulado.');
       }
+      setCooldownSeconds(0);
 
       if (!Array.isArray(data.questions) || data.questions.length === 0) {
         throw new Error('O servidor não retornou questões válidas para o simulado.');
@@ -991,11 +1038,20 @@ export function MockExamView({
           </div>
         </div>
 
-        {/* Notice or Grounding Warning */}
-        {activeSession.notice && (
-          <div className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/30 p-3 text-xs text-blue-900 dark:text-blue-200">
-            {activeSession.notice}
-          </div>
+        {/* Notice, Fallback or Grounding Warning */}
+        {(activeSession.usedFallback || activeSession.notice) && (
+          <ApiQuotaNotice
+            usedFallback={Boolean(activeSession.usedFallback)}
+            fallbackLabel={
+              activeSession.usedFallback
+                ? 'Banco local do blueprint oficial (simulado gerado sem dependência da IA).'
+                : undefined
+            }
+            message={
+              activeSession.notice ||
+              'Simulado montado com fallback local do blueprint oficial.'
+            }
+          />
         )}
         {activeSession.groundingStatus === 'unverified' && (
           <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3 flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
@@ -1342,18 +1398,33 @@ export function MockExamView({
             </ul>
           </div>
 
+          {selectedExam === 'SC-200' && (
+            <SecurityBrainRefCard
+              examCode="SC-200"
+              variant="simulado"
+              activeRef={sc200DriveRef}
+              onToast={onShowToast}
+            />
+          )}
+
           {loadError && (
-            <div className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 p-3 flex items-start gap-2 text-xs text-red-700 dark:text-red-300">
-              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-              <span>{loadError}</span>
-            </div>
+            <ApiQuotaNotice
+              message={loadQuotaInfo?.message ?? loadError}
+              isRateLimited={loadQuotaInfo?.isRateLimited}
+              retryAfterSeconds={cooldownSeconds}
+              usedFallback={loadQuotaInfo?.usedFallback}
+              fallbackLabel={loadQuotaInfo?.fallbackLabel}
+              onRetry={() => void handleStartExam()}
+              retryLabel="Tentar novamente"
+              retryDisabled={isGenerating}
+            />
           )}
 
           <button
             type="button"
-            disabled={isGenerating}
+            disabled={isGenerating || cooldownSeconds > 0}
             onClick={() => void handleStartExam()}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             {isGenerating ? (
               <>

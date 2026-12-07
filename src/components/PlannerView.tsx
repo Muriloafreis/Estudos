@@ -449,22 +449,22 @@ export function PlannerView({
                       <p
                         className={`text-sm font-medium ${
                           task.completed
-                            ? 'line-through text-slate-400 dark:text-slate-500'
+                            ? 'line-through text-slate-500 dark:text-slate-400'
                             : 'text-slate-900 dark:text-slate-100'
                         }`}
                       >
                         {task.title}
                       </p>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
                         <span>{subj?.name ?? 'Geral'}</span>
                         <span aria-hidden="true">·</span>
                         <span
                           className={
                             isOverdue
-                              ? 'text-red-600 dark:text-red-400 font-medium'
+                              ? 'text-red-700 dark:text-red-400 font-medium'
                               : isToday
-                              ? 'text-amber-600 dark:text-amber-400 font-medium'
-                              : ''
+                                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                : ''
                           }
                         >
                           {dateDisplay}
@@ -482,9 +482,9 @@ export function PlannerView({
                       <button
                         type="button"
                         onClick={() => onScheduleInCalendar(task)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                       >
-                        <CalendarPlus className="h-3 w-3" />
+                        <CalendarPlus className="h-3 w-3" aria-hidden="true" />
                         <span>Calendar</span>
                       </button>
                     )}
@@ -492,19 +492,19 @@ export function PlannerView({
                       <button
                         type="button"
                         onClick={() => onFocusTask(task)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                       >
-                        <Play className="h-3 w-3" />
+                        <Play className="h-3 w-3" aria-hidden="true" />
                         <span>Focar</span>
                       </button>
                     )}
                     <button
                       type="button"
                       onClick={() => onDeleteTask(task.id)}
-                      aria-label="Excluir tarefa"
-                      className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-lg"
+                      aria-label={`Excluir tarefa "${task.title}"`}
+                      className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
                 </li>
